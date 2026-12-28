@@ -1,0 +1,2919 @@
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/README.md b/aiengine/runtime/neurdbrt/model/ptnas/README.md
+new file mode 100644
+index 00000000..71833404
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/README.md
+@@ -0,0 +1,25 @@
++# ptnas
++
++The search-then-train implementation of `PREDICT`, next to the in-context
++`tabpfn` one:
++
++```sql
++SET nr_search_budget = 10;   -- pTNAS search budget T_max, in seconds (0 = 10 s)
++PREDICT VALUE OF y FROM t TRAIN ptnas ON a, b, c;
++```
++
++Rows whose target is NULL are only predicted; the rest form the training set,
++of which 20 % (seed 42) is held out for successive halving and early stopping.
++Features go through the same `TabularPreprocessor` as `tabpfn`.
++
++- `core/` is pTNAS copied from github.com/NLGithubWP/pTNAS at commit `32e0225`
++  (`src/proxies/ptproxy.py`, `src/search_space/{base,mlp,resnet}.py`,
++  `src/search_algorithm/ea.py`, `src/model/base.py` -> `encoders.py`,
++  `utils/table_data.py`, `scripts/ptnas_full.py`). Only the imports changed
++  (relative imports; a local `TaskType` instead of relbench), and `TableData`
++  keeps its materialized train dataset. `core/run.py` is new: it chains the
++  `ptnas_full` steps on an in-memory table.
++- `stateful.py` / `builder.py` connect it to the engine's two-phase protocol.
++
++Environment: `NEURDB_PTNAS_DEVICE` (default `cuda:0` when available),
++`NEURDB_STAGE_LOG` (JSON-lines per-stage timings, shared with `tabpfn`).
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/__init__.py b/aiengine/runtime/neurdbrt/model/ptnas/__init__.py
+new file mode 100644
+index 00000000..aa304097
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/__init__.py
+@@ -0,0 +1,8 @@
++from neurdbrt.model import register_model
++
++from .builder import PTNASModelBuilder
++from .stateful import StatefulPTNAS
++
++
++def neurdb_on_start():
++    register_model("ptnas", PTNASModelBuilder)
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/builder.py b/aiengine/runtime/neurdbrt/model/ptnas/builder.py
+new file mode 100644
+index 00000000..dd853201
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/builder.py
+@@ -0,0 +1,188 @@
++"""pTNAS runtime model builder (search-then-train path of PREDICT).
++
++``PREDICT ... TRAIN ptnas`` is the second physical implementation of the
++PREDICT operator, next to the in-context ``tabpfn``. It uses the same typed
++payload and the same two-phase protocol:
++
++- :meth:`train` collects the labelled rows (rows whose target is NULL are
++  prediction-only and skipped), then runs a pTNAS search within the budget
++  set by ``nr_search_budget`` and trains the chosen architecture. The fitted
++  :class:`~.stateful.StatefulPTNAS` is exposed as ``self.model`` so ``Setup``
++  can keep it in the in-process session store keyed by ``model_id``.
++- :meth:`inference` predicts each streamed batch and sends the results back
++  per batch.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import os
++import time
++from typing import Dict, List, Optional, Sequence
++
++import numpy as np
++import pandas as pd
++import torch
++from neurdbrt.app.msg import InferenceResultResponse
++from neurdbrt.app.ws import WebsocketSender
++from neurdbrt.dataloader import StreamingDataSet
++from neurdbrt.log import logger
++
++from ..base import BuilderBase
++from ..tabpfn.model import REGRESSION
++from ..typed import record_stage, split_labelled
++from .stateful import StatefulPTNAS
++
++
++class PTNASModelBuilder(BuilderBase):
++    def __init__(self, args):
++        super().__init__(args)
++        self._logger = logger.bind(model="pTNAS")
++        self._task_type: str = REGRESSION
++        self._stype_hints: Dict[str, str] = {}
++        self._id_cols: Sequence[str] = ()
++        self._search_budget: Optional[float] = None
++
++    def configure(
++        self,
++        *,
++        task_type: Optional[str] = None,
++        stype_hints: Optional[Dict[str, str]] = None,
++        id_cols: Optional[Sequence[str]] = None,
++        search_budget: Optional[float] = None,
++    ):
++        if task_type is not None:
++            self._task_type = task_type
++        if stype_hints is not None:
++            self._stype_hints = dict(stype_hints)
++        if id_cols is not None:
++            self._id_cols = list(id_cols)
++        if search_budget:
++            self._search_budget = float(search_budget)
++        return self
++
++    @staticmethod
++    def _device() -> str:
++        return os.environ.get("NEURDB_PTNAS_DEVICE") or (
++            "cuda:0" if torch.cuda.is_available() else "cpu"
++        )
++
++    # -- train phase ----------------------------------------------------------
++
++    async def train(
++        self,
++        train_loader: StreamingDataSet,
++        val_loader: StreamingDataSet,
++        test_loader: StreamingDataSet,
++        epoch: int,
++        train_batch_num: int,
++        eva_batch_num: int,
++        test_batch_num: int,
++        feature_names: List[str],
++        target_name: str,
++    ):
++        log = self._logger.bind(task="train")
++        start = time.time()
++
++        rows: List[List] = []
++        labels: List = []
++        batch_idx = -1
++        async for batch in train_loader:
++            batch_idx += 1
++            rows.extend(batch["value"])
++            labels.extend(batch["y"])
++            if batch_idx + 1 == train_batch_num:
++                break
++        await self._drain(val_loader, eva_batch_num)
++        await self._drain(test_loader, test_batch_num)
++        t_collect = time.time() - start
++
++        rows, labels, n_prediction_only = split_labelled(rows, labels)
++        if not rows:
++            raise ValueError("pTNAS training set is empty: every row has a NULL target")
++
++        feat_df = pd.DataFrame(rows, columns=feature_names)
++        log.info(
++            "training rows collected",
++            n_labelled=len(feat_df),
++            n_prediction_only=n_prediction_only,
++            n_features=len(feature_names),
++            task_type=self._task_type,
++            search_budget=self._search_budget,
++        )
++
++        stateful = StatefulPTNAS(
++            target_col=target_name,
++            task_type=self._task_type,
++            feature_names=feature_names,
++            stype_hints=self._stype_hints,
++            id_cols=self._id_cols,
++            device=self._device(),
++            search_budget=self._search_budget,
++            log=lambda msg, **kw: log.info(msg, **kw),
++        )
++        # search + training is CPU/GPU bound: keep the event loop responsive
++        await asyncio.get_running_loop().run_in_executor(
++            None, stateful.fit, feat_df, labels
++        )
++        self._model = stateful
++
++        total = time.time() - start
++        log.info("search and training done", total_s=round(total, 2), **stateful.report)
++        record_stage(
++            "ptnas",
++            "train",
++            collect_s=t_collect,
++            total_s=total,
++            n_labelled=len(feat_df),
++            n_prediction_only=n_prediction_only,
++            **stateful.report,
++        )
++
++    async def _drain(self, loader: StreamingDataSet, n: int):
++        if not n:
++            return
++        idx = -1
++        async for _ in loader:
++            idx += 1
++            if idx + 1 == n:
++                break
++
++    # -- inference phase ------------------------------------------------------
++
++    async def inference(
++        self,
++        data_loader: StreamingDataSet,
++        inf_batch_num: int,
++        feature_names: List[str],
++        target_name: str,
++        session_id: str,
++    ):
++        log = self._logger.bind(task="inference")
++        stateful: StatefulPTNAS = self._model
++        if not isinstance(stateful, StatefulPTNAS):
++            raise RuntimeError(
++                "pTNAS inference requires a trained model; none was loaded "
++                "(model_id not found in session_store)."
++            )
++
++        start = time.time()
++        all_preds: List[List[float]] = []
++        n_rows = 0
++        batch_idx = -1
++        async for batch in data_loader:
++            batch_idx += 1
++            feat_df = pd.DataFrame(batch["value"], columns=feature_names)
++            preds = np.asarray(stateful.predict_batch(feat_df), dtype=float).ravel().tolist()
++            all_preds.append(preds)
++            n_rows += len(preds)
++            asyncio.create_task(
++                WebsocketSender.send(InferenceResultResponse(session_id, [preds]).to_json())
++            )
++            if batch_idx + 1 == inf_batch_num:
++                break
++
++        elapsed = time.time() - start
++        log.info("inference end", batches=batch_idx + 1, n=n_rows, elapsed_s=round(elapsed, 2))
++        record_stage("ptnas", "inference", n=n_rows, total_s=elapsed)
++        return all_preds
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/__init__.py b/aiengine/runtime/neurdbrt/model/ptnas/core/__init__.py
+new file mode 100644
+index 00000000..2e350bf9
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/__init__.py
+@@ -0,0 +1,7 @@
++"""Vendored pTNAS core (search spaces, pTProxy, EA, successive halving).
++
++Copied from pTNAS (github.com/NLGithubWP/pTNAS, commit 32e0225). Only the
++imports were changed (relative imports; a local ``TaskType`` replaces the one
++from relbench) and ``TableData`` keeps its materialized train dataset. Engine
++glue lives one level up, in ``neurdbrt.model.ptnas``.
++"""
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/baselines.py b/aiengine/runtime/neurdbrt/model/ptnas/core/baselines.py
+new file mode 100644
+index 00000000..0e174120
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/baselines.py
+@@ -0,0 +1,148 @@
++"""Experiment baselines for the search step of ``PREDICT ... TRAIN ptnas``.
++
++They replace only the architecture-selection step of :func:`core.run.search_and_train`; data
++handling, the validation split and the final training of the chosen architecture stay identical:
++
++- ``eanas``: training-based NAS (regularized evolution). Every candidate is trained for
++  ``EA_EVAL_EPOCHS`` epochs and scored by its validation metric, until the time budget is spent.
++- ``fixed:<c1>-<c2>-...``: no search; one fixed ResNet architecture is trained directly.
++
++Selected per PREDICT by the experiment driver through the file named in
++``$NEURDB_PTNAS_STRATEGY_FILE`` (content ``ptnas``, ``eanas`` or ``fixed:...``); without that
++variable, or with ``ptnas``, the regular pTNAS search runs.
++"""
++
++from __future__ import annotations
++
++import collections
++import os
++import random
++import time
++from typing import Callable, Dict, List
++
++import torch
++import torch_frame.data
++
++from . import ptnas_full as pf
++from .encoders import construct_stype_encoder_dict, default_stype_encoder_cls_kwargs
++from .search_space import PTNASResNet
++from .table_data import TaskType
++
++# final training of the chosen architecture, as in core.run.search_and_train
++FINAL = dict(lr=0.001, batch=256, dropout=0.2, max_batches=20, early_stop=10, epochs=200)
++EA_POPULATION, EA_SAMPLE, EA_EVAL_EPOCHS = 10, 3, 3
++
++
++def _build(arch, table_data):
++    return pf.build_model(space_name="resnet", arch=arch, table_data=table_data,
++                          stype_encoder_dict=construct_stype_encoder_dict(default_stype_encoder_cls_kwargs),
++                          dropout_prob=FINAL["dropout"], out_channels=1)
++
++
++def _loaders(table_data):
++    return (torch_frame.data.DataLoader(table_data.train_tf, batch_size=FINAL["batch"], shuffle=True),
++            torch_frame.data.DataLoader(table_data.val_tf, batch_size=FINAL["batch"], shuffle=False))
++
++
++def _sync(dev):
++    if dev.type == "cuda":
++        torch.cuda.synchronize(dev)
++
++
++def _final_train(arch, state, trained_epochs, table_data, is_reg, dev):
++    """Step 3 of core.run.search_and_train: warm-started training of the chosen architecture."""
++    t0 = time.time()
++    model = _build(arch, table_data)
++    if is_reg:
++        pf.deactivate_dropout(model)
++    if state is not None:
++        model.load_state_dict(state)
++    train_loader, val_loader = _loaders(table_data)
++    extra = max(0, FINAL["epochs"] - trained_epochs)
++    if extra > 0:
++        model, _ = pf.train_model(model, train_loader, val_loader, is_reg, num_epochs=extra, lr=FINAL["lr"],
++                                  max_batches_per_epoch=FINAL["max_batches"],
++                                  early_stop_patience=FINAL["early_stop"])
++    _sync(dev)
++    return model, time.time() - t0, extra
++
++
++def _result(model, arch, best_val, is_reg, t_search, t_final, trained, extra, strategy):
++    return {"model": model, "arch": list(arch), "best_val": float(best_val), "is_regression": is_reg,
++            "config": {"population": EA_POPULATION, "generations": 0, "top_k": 0},
++            "timings": {"filter_s": 0.0, "refine_s": t_search, "final_train_s": t_final},
++            "sh_epochs": int(trained), "extra_epochs": int(extra), "strategy": strategy}
++
++
++def _setup(device, seed):
++    dev = torch.device(device)
++    pf.device = dev
++    pf.set_seed(seed)
++    random.seed(seed)
++    return dev
++
++
++def eanas_search_and_train(table_data, *, given_time_budget=None, device="cuda:0", seed=42,
++                           log: Callable[..., None] = lambda *a, **k: None, **_) -> Dict:
++    dev = _setup(device, seed)
++    is_reg = table_data.task_type == TaskType.REGRESSION
++    train_loader, val_loader = _loaders(table_data)
++    better = (lambda a, b: a < b) if is_reg else (lambda a, b: a > b)
++
++    def evaluate(arch):
++        model = _build(arch, table_data)
++        model, _ = pf.train_model(model, train_loader, val_loader, is_reg, num_epochs=EA_EVAL_EPOCHS,
++                                  lr=FINAL["lr"], max_batches_per_epoch=FINAL["max_batches"],
++                                  early_stop_patience=FINAL["early_stop"])
++        val = pf.evaluate_model(model, val_loader, is_reg)[0]
++        return {"arch": list(arch), "val": float(val), "state": pf.clone_state_dict_to_cpu(model)}
++
++    t0 = time.time()
++    deadline = t0 + float(given_time_budget or 10.0)
++    population, best, n_eval = collections.deque(), None, 0
++    while best is None or time.time() < deadline:
++        if len(population) < EA_POPULATION:
++            arch = [random.choice(PTNASResNet.channel_choices_large)
++                    for _ in range(random.choice(PTNASResNet.blocks_choices_large))]
++        else:
++            sample = random.sample(list(population), EA_SAMPLE)
++            parent = min(sample, key=lambda r: r["val"]) if is_reg else max(sample, key=lambda r: r["val"])
++            arch = PTNASResNet.mutate_architecture(parent["arch"], 0.3)
++        rec = evaluate(arch)
++        n_eval += 1
++        population.append(rec)
++        if len(population) > EA_POPULATION:
++            population.popleft()
++        if best is None or better(rec["val"], best["val"]):
++            best = rec
++    _sync(dev)
++    t_search = time.time() - t0
++    log("eanas search done", evaluated=n_eval, best_arch=best["arch"], best_val=round(best["val"], 5),
++        search_s=round(t_search, 2))
++    model, t_final, extra = _final_train(best["arch"], best["state"], EA_EVAL_EPOCHS, table_data, is_reg, dev)
++    return _result(model, best["arch"], best["val"], is_reg, t_search, t_final, EA_EVAL_EPOCHS, extra, "eanas")
++
++
++def fixed_search_and_train(arch: List[int]):
++    def run(table_data, *, device="cuda:0", seed=42, **_) -> Dict:
++        dev = _setup(device, seed)
++        is_reg = table_data.task_type == TaskType.REGRESSION
++        model, t_final, extra = _final_train(arch, None, 0, table_data, is_reg, dev)
++        val = pf.evaluate_model(model, _loaders(table_data)[1], is_reg)[0]
++        return _result(model, arch, val, is_reg, 0.0, t_final, 0, extra, "fixed")
++    return run
++
++
++def select_search_fn(default: Callable) -> Callable:
++    """The search step for this PREDICT: pTNAS (default) or an experiment baseline."""
++    path = os.environ.get("NEURDB_PTNAS_STRATEGY_FILE")
++    if not path or not os.path.exists(path):
++        return default
++    strategy = open(path).read().strip()
++    if strategy in ("", "ptnas"):
++        return default
++    if strategy == "eanas":
++        return eanas_search_and_train
++    if strategy.startswith("fixed:"):
++        return fixed_search_and_train([int(c) for c in strategy[len("fixed:"):].split("-")])
++    raise ValueError(f"unknown pTNAS strategy {strategy!r} in {path}")
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/encoders.py b/aiengine/runtime/neurdbrt/model/ptnas/core/encoders.py
+new file mode 100644
+index 00000000..4bbb9e42
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/encoders.py
+@@ -0,0 +1,27 @@
++import torch
++import torch_frame
++
++from typing import Any, Dict
++
++default_stype_encoder_cls_kwargs: Dict[torch_frame.stype, Any] = {
++    torch_frame.categorical: (torch_frame.nn.EmbeddingEncoder, {}),
++    torch_frame.numerical: (torch_frame.nn.LinearEncoder, {}),
++    torch_frame.multicategorical: (
++        torch_frame.nn.MultiCategoricalEmbeddingEncoder,
++        {},
++    ),
++    torch_frame.embedding: (torch_frame.nn.LinearEmbeddingEncoder, {}),
++    torch_frame.timestamp: (torch_frame.nn.TimestampEncoder, {}),
++}
++
++
++def construct_stype_encoder_dict(
++        stype_encoder_cls_kwargs: Dict[torch_frame.stype, Any],
++) -> Dict[torch_frame.stype, torch.nn.Module]:
++    stype_encoder_dict = {
++        stype: stype_encoder_cls_kwargs[stype][0](
++            **stype_encoder_cls_kwargs[stype][1]
++        )
++        for stype in stype_encoder_cls_kwargs.keys()
++    }
++    return stype_encoder_dict
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/proxies/__init__.py b/aiengine/runtime/neurdbrt/model/ptnas/core/proxies/__init__.py
+new file mode 100644
+index 00000000..e257eeb7
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/proxies/__init__.py
+@@ -0,0 +1 @@
++"""pTProxy, the zero-cost proxy pTNAS uses to filter architectures."""
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/proxies/ptproxy.py b/aiengine/runtime/neurdbrt/model/ptnas/core/proxies/ptproxy.py
+new file mode 100644
+index 00000000..020295cb
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/proxies/ptproxy.py
+@@ -0,0 +1,195 @@
++import time
++import math
++from functools import partial
++from typing import List, Tuple, Optional
++
++import torch
++from torch import nn
++
++
++class IntegratedHook:
++    """
++    Collects (1) ReLU outputs for original & perturbed inputs,
++            (2) V = activation * |grad| for each ReLU during backward.
++    """
++
++    def __init__(self):
++        self.originals: List[torch.Tensor] = []
++        self.perturbations: List[torch.Tensor] = []
++        self.Vs: List[torch.Tensor] = []
++        self.clean_activation_map = {}
++        self.is_perturbed = False
++
++    def forward_hook(self, module: nn.Module, inputs, output: torch.Tensor):
++        if isinstance(module, nn.ReLU):
++            if self.is_perturbed:
++                self.perturbations.append(output)
++            else:
++                self.originals.append(output)
++                self.clean_activation_map[id(module)] = output
++        output.register_hook(partial(self.backward_hook, module=module))
++
++    def backward_hook(self, grad: torch.Tensor, module: nn.Module):
++        act = self.clean_activation_map[id(module)]
++        V = act * grad.abs()
++        self.Vs.append(V)
++
++    def trajectory_lengths(self, epsilon: float) -> List[torch.Tensor]:
++        # in case some nets have fewer ReLUs on one pass, zip limits to the shortest
++        return [(p - o).abs().norm() / epsilon
++                for o, p in zip(self.originals, self.perturbations)]
++
++    def clear(self):
++        self.originals.clear()
++        self.perturbations.clear()
++        self.Vs.clear()
++        self.clean_activation_map.clear()
++
++
++@torch.no_grad()
++def _linearize(model: nn.Module) -> dict:
++    """store signs; make weights non-negative in-place."""
++    signs = {}
++    for name, p in model.named_parameters():  # ← only parameters
++        signs[name] = torch.sign(p)
++        p.abs_()
++    return signs
++
++
++@torch.no_grad()
++def _nonlinearize(model: nn.Module, signs: dict):
++    for name, p in model.named_parameters():
++        p.mul_(signs[name])
++
++
++def _weighted_score_traj_width(traj: List[torch.Tensor], Vs: List[torch.Tensor]) -> torch.Tensor:
++    # deeper layers get smaller weights via inverse trajectory length; also scale by width
++    if not traj or not Vs:
++        return torch.tensor(0.0, device=Vs[0].device) if Vs else torch.tensor(0.0)
++
++    traj_rev = list(reversed(traj))
++    inv = [1.0 / (t + 1e-6) for t in traj_rev]
++    inv_sum = sum(inv)
++    weights = [i / inv_sum for i in inv]
++    total = sum(w * V.flatten().sum() * V.shape[1] for w, V in zip(weights, Vs))
++    return total
++
++
++def _weighted_score_traj_only(traj: List[torch.Tensor], Vs: List[torch.Tensor]) -> torch.Tensor:
++    if not traj or not Vs:
++        return torch.tensor(0.0, device=Vs[0].device) if Vs else torch.tensor(0.0)
++    traj_rev = list(reversed(traj))
++    inv = [1.0 / (t + 1e-6) for t in traj_rev]
++    inv_sum = sum(inv)
++    weights = [i / inv_sum for i in inv]
++    return sum(w * V.flatten().sum() for w, V in zip(weights, Vs))
++
++
++def _weighted_score_width_only(traj: List[torch.Tensor], Vs: List[torch.Tensor]) -> torch.Tensor:
++    if not Vs:
++        return torch.tensor(0.0)
++    return sum(V.flatten().sum() * V.shape[1] for V in Vs) / 10.0
++
++
++@torch.no_grad()
++def _assert_has_attr(obj, name: str):
++    if not hasattr(obj, name):
++        raise ValueError(f"need {name}, but the object {obj} does not have it.")
++
++
++def ptproxy_score(
++        arch: nn.Module,
++        batch_data: torch.Tensor,
++        device: str = "cpu",
++        *,
++        use_wo_embedding: bool = False,  # True: arch.forward_wo_embedding; False: arch.forward
++        linearize_target: Optional[nn.Module] = None,  # Specify which submodule to linearize; None means linearize the entire arch
++        epsilon: float = 1e-5,
++        weight_mode: str = "traj_width",
++        use_fp64: bool = False,
++        respect_input: bool = False,
++) -> Tuple[float, float]:
++    """
++    Compute pTProxy score (zero-cost proxy).
++    Differences from the old version:
++      1) No longer guesses based on space_name, fully controlled by use_wo_embedding / linearize_target explicitly;
++      2) Other processes and weight modes remain consistent.
++    Returns: (score, elapsed_seconds)
++    """
++    assert isinstance(arch, nn.Module)
++    arch = arch.to(device)
++
++    x = batch_data.to(device) if respect_input else torch.ones_like(batch_data).to(device)
++    # eps_base = x.detach().abs().median().item()
++    # epsilon = 1e-3 if eps_base == 0 else 1e-2 * eps_base
++
++    dtype = torch.float64 if use_fp64 else torch.float32
++
++    # Select forward function (explicit switch)
++    if use_wo_embedding:
++        _assert_has_attr(arch, "forward_wo_embedding")
++        fwd = arch.forward_wo_embedding
++    else:
++        fwd = arch.forward
++
++    # Select linearization target (explicitly specify submodule; default is to linearize the entire model)
++    target = linearize_target if linearize_target is not None else arch
++
++    arch.eval()  # disable Dropout; BN uses running stats
++    arch.zero_grad(set_to_none=True)
++
++    # 1) Linearize: take absolute value of parameters and save signs to avoid positive/negative cancellation
++    signs = _linearize(target)
++
++    # 2) Register ReLU hooks: record original/perturbed forward activations & backward |grad|, forming V = act * |grad|
++    hook_obj = IntegratedHook()
++    handles: List[torch.utils.hooks.RemovableHandle] = []
++    try:
++        for m in arch.modules():
++            if isinstance(m, nn.ReLU):
++                handles.append(m.register_forward_hook(hook_obj.forward_hook))
++
++        # 3) Two forward passes: original x and perturbed x+δ (δ ~ N(0, I)*epsilon)
++        x = x.to(dtype)
++        delta_x = torch.randn_like(x) * epsilon
++
++        if "cuda" in device:
++            torch.cuda.synchronize()
++        t0 = time.time()
++
++        hook_obj.is_perturbed = False
++        out = fwd(x)  # Original input, collect a(x)
++
++        hook_obj.is_perturbed = True
++        _ = fwd(x + delta_x)  # Perturbed input, collect a(x+δ)
++
++        # 4) Trajectory length tau: ||a(x+δ) - a(x)|| / epsilon
++        traj = hook_obj.trajectory_lengths(epsilon)
++
++        # 5) Backward pass once to ReLU outputs, hooks collect V = act * |grad|
++        torch.sum(out).backward()
++
++        # 6) Aggregate weights: three modes (default traj_width)
++        if weight_mode == "traj":
++            total = _weighted_score_traj_only(traj, hook_obj.Vs)
++        elif weight_mode == "width":
++            total = _weighted_score_width_only(traj, hook_obj.Vs)
++        else:  # "traj_width"
++            total = _weighted_score_traj_width(traj, hook_obj.Vs)
++
++        if "cuda" in device:
++            torch.cuda.synchronize()
++        t1 = time.time()
++
++        # 7) Numerical cleanup and return
++        score = float(total.detach().item())
++        if not math.isfinite(score):
++            score = 1e8 if score > 0 else -1e8
++
++        return score, (t1 - t0)
++
++    finally:
++        for h in handles:
++            h.remove()
++        hook_obj.clear()
++        _nonlinearize(target, signs)
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/ptnas_full.py b/aiengine/runtime/neurdbrt/model/ptnas/core/ptnas_full.py
+new file mode 100644
+index 00000000..cdf44bca
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/ptnas_full.py
+@@ -0,0 +1,767 @@
++#!/usr/bin/env python3
++"""
++pTNAS-Full: Single EA without size grouping
++
++Difference from ptnas.py:
++- Step 1: One EA (pop=60, gen=15) over all architectures → top 15 → SH
++- No small/medium/large grouping
++"""
++
++import argparse
++import copy
++import csv
++import gc
++import math
++import os
++import random
++import time
++from datetime import datetime
++from typing import List, Tuple, Dict
++
++from tqdm import tqdm
++import numpy as np
++import torch
++from torch.nn import L1Loss, BCEWithLogitsLoss
++from torch.utils.data import Subset
++from sklearn.metrics import mean_absolute_error, roc_auc_score
++import torch_frame.data
++
++from .encoders import construct_stype_encoder_dict, default_stype_encoder_cls_kwargs
++from .table_data import TableData, TaskType
++from .search_space import PTNASMLP, PTNASResNet
++from .proxies.ptproxy import ptproxy_score
++from .search_algorithm import evolutionary_algorithm
++
++device = torch.device("cpu")
++
++# Profiler-derived dataset-specific timing constants from current pTNAS-Full logs
++# (May 2026, eta-growth + checkpoint-reuse implementation).
++# These are used only for time-aware planning when --given_time_budget is set.
++# The values were estimated from prior logs by:
++# - proxy_eval_seconds: selection_time / (population * generations)
++# - SH time: a simple linear fit over SH workload
++#            sh_time ~= sh_workload_seconds * workload(K, U, eta)
++#
++# The workload is the total candidate-epoch budget actually consumed by SH:
++#   sum_r |C_r| * U_r
++# where U_{r+1} = U_r * eta and |C_{r+1}| = ceil(|C_r| / eta).
++#
++# This keeps the planner simple while allowing different datasets to use
++# different time profiles instead of a single global constant.
++DEFAULT_PROXY_EVAL_SECONDS = 0.00246
++DEFAULT_SH_WORKLOAD_SECONDS = 0.72
++PROFILED_FINAL_TRAIN_SECONDS = 9.62
++
++DATASET_TIME_PROFILES = {
++    "avito-user-clicks": {
++        "proxy_eval_seconds": 0.002418886,
++        "sh_workload_seconds": 0.686087926,
++    },
++    "event-user-attendance": {
++        "proxy_eval_seconds": 0.002473236,
++        "sh_workload_seconds": 0.403128171,
++    },
++    "event-user-repeat": {
++        "proxy_eval_seconds": 0.002156231,
++        "sh_workload_seconds": 0.295340761,
++    },
++    "hm-item-sales": {
++        "proxy_eval_seconds": 0.002374667,
++        "sh_workload_seconds": 2.457773336,
++    },
++    "ratebeer-beer-positive": {
++        "proxy_eval_seconds": 0.002565407,
++        "sh_workload_seconds": 0.582893054,
++    },
++    "ratebeer-user-active": {
++        "proxy_eval_seconds": 0.003115209,
++        "sh_workload_seconds": 0.382646807,
++    },
++    "trial-site-success": {
++        "proxy_eval_seconds": 0.002071836,
++        "sh_workload_seconds": 0.587443852,
++    },
++    "trial-study-outcome": {
++        "proxy_eval_seconds": 0.003687986,
++        "sh_workload_seconds": 0.360230144,
++    },
++}
++
++
++def deactivate_dropout(net):
++    for module in net.modules():
++        if isinstance(module, (torch.nn.Dropout, torch.nn.Dropout2d, torch.nn.Dropout3d)):
++            module.eval()
++            for param in module.parameters():
++                param.requires_grad = False
++
++
++def test(net, loader, early_stop=-1, is_regression=False):
++    pred_list, y_list = [], []
++    early_stop = early_stop if early_stop > 0 else len(loader.dataset)
++    if not is_regression:
++        net.eval()
++    for idx, batch in tqdm(enumerate(loader), total=len(loader), leave=False, desc="Testing", disable=True):
++        with torch.no_grad():
++            batch = batch.to(device)
++            y = batch.y.float()
++            pred = net(batch)
++            pred = pred.view(-1) if pred.size(1) == 1 else pred
++            pred_list.append(pred.detach().cpu())
++            y_list.append(y.detach().cpu())
++        if idx > early_stop:
++            break
++    pred_list = torch.cat(pred_list, dim=0)
++    pred_logits = pred_list
++    pred_list = torch.sigmoid(pred_list)
++    y_list = torch.cat(y_list, dim=0).numpy()
++    return pred_logits.numpy(), pred_list.numpy(), y_list
++
++
++def set_seed(seed=42):
++    torch.manual_seed(seed)
++    np.random.seed(seed)
++    random.seed(seed)
++    if torch.cuda.is_available():
++        torch.cuda.manual_seed_all(seed)
++
++
++def get_num_cols(table_data):
++    return sum(len(names) for names in table_data.col_names_dict.values())
++
++
++def build_model(space_name, arch, table_data, stype_encoder_dict, dropout_prob=0.2, out_channels=1):
++    num_cols = get_num_cols(table_data)
++    if space_name == 'mlp':
++        return PTNASMLP(
++            channels=num_cols, out_channels=out_channels,
++            num_layers=len(arch) + 1,
++            col_stats=table_data.col_stats,
++            col_names_dict=table_data.col_names_dict,
++            stype_encoder_dict=stype_encoder_dict,
++            hidden_dims=arch,
++            normalization='layer_norm',
++            dropout_prob=dropout_prob,
++        ).to(device)
++    return PTNASResNet(
++        channels=num_cols, out_channels=out_channels,
++        num_layers=len(arch),
++        col_stats=table_data.col_stats,
++        col_names_dict=table_data.col_names_dict,
++        stype_encoder_dict=stype_encoder_dict,
++        block_widths=arch,
++        normalization='layer_norm',
++        dropout_prob=dropout_prob,
++    ).to(device)
++
++
++def clone_state_dict_to_cpu(model):
++    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
++
++
++def compute_sh_workload(top_k: int, unit_epochs: int = 1, eta: int = 3):
++    cur_candidates = max(1, int(top_k))
++    cur_epochs = max(1, int(unit_epochs))
++    workload = 0
++    while cur_candidates > 1:
++        workload += cur_candidates * cur_epochs
++        cur_candidates = math.ceil(cur_candidates / eta)
++        cur_epochs *= eta
++    return workload
++
++
++def get_dataset_time_profile(dataset_name: str):
++    return DATASET_TIME_PROFILES.get(
++        dataset_name,
++        {
++            "proxy_eval_seconds": DEFAULT_PROXY_EVAL_SECONDS,
++            "sh_workload_seconds": DEFAULT_SH_WORKLOAD_SECONDS,
++        },
++    )
++
++
++def resolve_time_aware_search_hparams(
++    given_time_budget: float,
++    dataset_name: str,
++    sh_min_epochs: int = 1,
++    eta: int = 3,
++    mk_ratio: float = 60.0,
++):
++    """
++    Infer (population, generations, top_k) from a search-time budget.
++
++    We keep the planner intentionally simple and close to the paper:
++      - population = 4 * generations
++      - explored models M ~= population * generations
++      - M / K ~= mk_ratio  =>  top_k ~= M / mk_ratio
++
++    The estimated search time is:
++      T1 = M * t1
++      T2 = workload(K, U, eta) * t2
++
++    where t1 and t2 are dataset-specific constants profiled from prior logs.
++    We enumerate generations and choose the largest configuration whose
++    estimated search time does not exceed the given budget.
++
++    Final retraining is not included here; it is reported separately.
++    """
++    if given_time_budget <= 0:
++        raise ValueError("given_time_budget must be positive")
++    if mk_ratio <= 0:
++        raise ValueError("mk_ratio must be positive")
++
++    profile = get_dataset_time_profile(dataset_name)
++    best_cfg = None
++    for generations in range(1, 61):
++        population = 4 * generations
++        explored_models = population * generations
++        top_k = max(1, round(explored_models / mk_ratio))
++        est_selection = profile["proxy_eval_seconds"] * explored_models
++        sh_workload = compute_sh_workload(top_k, unit_epochs=sh_min_epochs, eta=eta)
++        est_sh = profile["sh_workload_seconds"] * sh_workload
++        est_search_total = est_selection + est_sh
++
++        if est_search_total <= given_time_budget:
++            best_cfg = {
++                "population": population,
++                "generations": generations,
++                "top_k": top_k,
++                "dataset_name": dataset_name,
++                "explored_models": explored_models,
++                "sh_workload": sh_workload,
++                "est_selection_seconds": est_selection,
++                "est_sh_seconds": est_sh,
++                "est_search_total_seconds": est_search_total,
++            }
++
++    if best_cfg is None:
++        generations = 1
++        population = 4
++        explored_models = population * generations
++        top_k = max(1, round(explored_models / mk_ratio))
++        est_selection = profile["proxy_eval_seconds"] * explored_models
++        sh_workload = compute_sh_workload(top_k, unit_epochs=sh_min_epochs, eta=eta)
++        est_sh = profile["sh_workload_seconds"] * sh_workload
++        best_cfg = {
++            "population": population,
++            "generations": generations,
++            "top_k": top_k,
++            "dataset_name": dataset_name,
++            "explored_models": explored_models,
++            "sh_workload": sh_workload,
++            "est_selection_seconds": est_selection,
++            "est_sh_seconds": est_sh,
++            "est_search_total_seconds": est_selection + est_sh,
++        }
++
++    return best_cfg
++
++
++def prepare_sample_batch_for_proxy(table_data, space_name, sample_size=256):
++    print(f"\n🔍 Preparing sample batch for proxy evaluation...")
++    sample_size = min(sample_size, len(table_data.train_tf))
++    sample_indices = random.sample(range(len(table_data.train_tf)), sample_size)
++    sample_subset = Subset(table_data.train_tf, sample_indices)
++    sample_loader = torch_frame.data.DataLoader(sample_subset, batch_size=min(4, sample_size), shuffle=False)
++    batch = next(iter(sample_loader)).to(device)
++
++    stype_encoder_dict = construct_stype_encoder_dict(default_stype_encoder_cls_kwargs)
++    num_cols = get_num_cols(table_data)
++
++    if space_name == 'mlp':
++        temp_model = PTNASMLP(
++            channels=num_cols, out_channels=1, num_layers=2,
++            col_stats=table_data.col_stats, col_names_dict=table_data.col_names_dict,
++            stype_encoder_dict=stype_encoder_dict, hidden_dims=[num_cols],
++            normalization='layer_norm', dropout_prob=0.2,
++        ).to(device)
++    else:
++        temp_model = PTNASResNet(
++            channels=num_cols, out_channels=1, num_layers=2,
++            col_stats=table_data.col_stats, col_names_dict=table_data.col_names_dict,
++            stype_encoder_dict=stype_encoder_dict, block_widths=[num_cols, num_cols],
++            normalization='layer_norm', dropout_prob=0.2,
++        ).to(device)
++
++    with torch.no_grad():
++        x_encoded, _ = temp_model.encoder(batch)
++        x_encoded = torch.mean(x_encoded, dim=1) if space_name == 'mlp' else x_encoded.view(x_encoded.size(0), -1)
++
++    del temp_model
++    if str(device).startswith('cuda'):
++        torch.cuda.empty_cache()
++        torch.cuda.synchronize()
++
++    print(f"✅ Encoded features: {x_encoded.shape}")
++    return x_encoded
++
++
++def create_evaluation_function(sample_batch_x, table_data, col_stats, col_names_dict,
++                                stype_encoder_dict, out_channels, space_name):
++    score_cache: Dict[Tuple[int, ...], float] = {}
++
++    def evaluate_func(arch):
++        arch_key = tuple(arch)
++        if arch_key in score_cache:
++            return score_cache[arch_key]
++        try:
++            model = build_model(
++                space_name=space_name,
++                arch=arch,
++                table_data=table_data,
++                stype_encoder_dict=stype_encoder_dict,
++                dropout_prob=0.2,
++                out_channels=out_channels,
++            )
++            net_for_proxy = model.mlp if space_name == 'mlp' else model.backbone
++
++            score, _ = ptproxy_score(
++                arch=net_for_proxy, batch_data=sample_batch_x, device=str(device),
++                use_wo_embedding=False, linearize_target=None,
++                epsilon=1e-5, weight_mode="traj_width", use_fp64=False,
++            )
++            del model
++        except Exception as e:
++            print(f"  ⚠️  Error on arch {arch}: {e}")
++            score = -1e10
++        finally:
++            if str(device).startswith('cuda'):
++                torch.cuda.empty_cache()
++                torch.cuda.synchronize()
++
++        score_cache[arch_key] = float(score)
++        return float(score)
++
++    evaluate_func.score_cache = score_cache
++    return evaluate_func
++
++
++def full_ea_selection(
++        space_name: str,
++        table_data,
++        sample_batch_x,
++        col_stats, col_names_dict, stype_encoder_dict,
++        out_channels: int,
++        top_k: int = 15,
++        population_size: int = 60,
++        generations: int = 15,
++) -> List[Tuple[List[int], float, str, float]]:
++    """Single evolutionary search over full search space, return top_k candidates."""
++    print(f"\n🎯 Full EA Selection (no grouping)")
++    print(f"   population={population_size}, generations={generations}, top_k={top_k}")
++
++    model_class = PTNASMLP if space_name == 'mlp' else PTNASResNet
++
++    evaluate_func = create_evaluation_function(
++        sample_batch_x=sample_batch_x, table_data=table_data,
++        col_stats=col_stats, col_names_dict=col_names_dict,
++        stype_encoder_dict=stype_encoder_dict, out_channels=out_channels,
++        space_name=space_name,
++    )
++
++    ea_results = evolutionary_algorithm(
++        model_class=model_class,
++        evaluate_func=evaluate_func,
++        population_size=population_size,
++        generations=generations,
++        elite_size=10,
++        mutation_rate=0.3,
++    )
++
++    ea_results.sort(key=lambda x: x[1], reverse=True)
++    top_models = ea_results[:top_k]
++
++    print(f"   ✅ EA complete, top {len(top_models)} candidates:")
++    for i, (arch, score) in enumerate(top_models):
++        print(f"     {i+1}. {arch} (score: {score:.4f})")
++
++    if str(device).startswith('cuda'):
++        torch.cuda.empty_cache()
++    gc.collect()
++
++    # Return in same format as ptnas.py: (arch, proxy_score, group, val_score)
++    return [(arch, score, 'full', None) for arch, score in top_models]
++
++
++def successive_halving(selected_models, space_name, table_data, is_regression,
++                       max_epochs=50, min_epochs=1, eta=3,
++                       train_batch_size=256, dropout_prob=0.2,
++                       train_lr=0.001, max_batches_per_epoch=20,
++                       early_stop_patience=10, deadline=None):
++    print(f"\n🏆 Successive Halving Selection")
++    print(f"   Candidates: {len(selected_models)}")
++
++    train_loader = torch_frame.data.DataLoader(table_data.train_tf, batch_size=train_batch_size, shuffle=True)
++    val_loader = torch_frame.data.DataLoader(table_data.val_tf, batch_size=train_batch_size, shuffle=False)
++
++    candidates = [
++        {
++            "arch": arch,
++            "proxy_score": proxy_score,
++            "group": group,
++            "val_score": val_score,
++            "state_dict": None,
++            "trained_epochs": 0,
++        }
++        for arch, proxy_score, group, val_score in selected_models
++    ]
++    current_epochs = min_epochs
++
++    while len(candidates) > 1 and current_epochs <= max_epochs:
++        print(f"   Round: {len(candidates)} candidates, +{current_epochs} epochs")
++        candidate_scores = []
++
++        out_of_time = False
++        for i, candidate in enumerate(candidates):
++            if deadline is not None and time.time() >= deadline and (candidate_scores or candidate["state_dict"] is not None):
++                # budget spent: rank what has been evaluated (this round, plus the rest of the previous round)
++                candidate_scores += [c for c in candidates[i:] if c["state_dict"] is not None]
++                out_of_time = True
++                break
++            arch = candidate["arch"]
++            proxy_score = candidate["proxy_score"]
++            group = candidate["group"]
++            print(f"     Training {i+1}/{len(candidates)}: {arch}")
++            stype_encoder_dict = construct_stype_encoder_dict(default_stype_encoder_cls_kwargs)
++            model = build_model(
++                space_name=space_name,
++                arch=arch,
++                table_data=table_data,
++                stype_encoder_dict=stype_encoder_dict,
++                dropout_prob=dropout_prob,
++                out_channels=1,
++            )
++            if candidate["state_dict"] is not None:
++                model.load_state_dict(candidate["state_dict"])
++
++            model, _ = train_model(model, train_loader, val_loader, is_regression,
++                                   num_epochs=current_epochs, lr=train_lr,
++                                   max_batches_per_epoch=max_batches_per_epoch,
++                                   early_stop_patience=early_stop_patience)
++            val_score = evaluate_model(model, val_loader, is_regression)[0]
++            candidate_scores.append({
++                "arch": arch,
++                "proxy_score": proxy_score,
++                "group": group,
++                "val_score": val_score,
++                "state_dict": clone_state_dict_to_cpu(model),
++                "trained_epochs": candidate["trained_epochs"] + current_epochs,
++            })
++
++            del model
++            if str(device).startswith('cuda'):
++                torch.cuda.empty_cache()
++                torch.cuda.synchronize()
++            gc.collect()
++
++        candidate_scores.sort(key=lambda x: x["val_score"], reverse=not is_regression)
++        keep_count = max(1, math.ceil(len(candidates) / eta))
++        candidates = candidate_scores[:keep_count]
++        print(
++            f"     Kept top {len(candidates)}, best val: {candidates[0]['val_score']:.4f}, "
++            f"winner cumulative epochs: {candidates[0]['trained_epochs']}"
++        )
++
++        if out_of_time or (deadline is not None and time.time() >= deadline):
++            break
++        if current_epochs < max_epochs:
++            current_epochs = min(max_epochs, current_epochs * eta)
++        else:
++            break
++
++    winner = candidates[0]
++    best_arch = winner["arch"]
++    best_val_score = winner["val_score"]
++    print(
++        f"   🏆 Best: {best_arch}, val={best_val_score:.4f}, "
++        f"cumulative epochs={winner['trained_epochs']}"
++    )
++    return best_arch, best_val_score, winner["state_dict"], winner["trained_epochs"]
++
++
++def train_model(model, train_loader, val_loader, is_regression,
++                num_epochs=200, lr=0.001, max_batches_per_epoch=20, early_stop_patience=10):
++    print(f"\n  Training: epochs={num_epochs}, lr={lr}")
++    train_start = time.time()
++
++    loss_fn = L1Loss() if is_regression else BCEWithLogitsLoss()
++    if is_regression:
++        deactivate_dropout(model)
++    higher_is_better = not is_regression
++
++    optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=lr)
++    model.to(device)
++    patience = 0
++    best_val_metric = -math.inf if higher_is_better else math.inf
++    best_model_state = None
++
++    for epoch in range(num_epochs):
++        model.train()
++        for idx, batch in enumerate(train_loader):
++            if idx > max_batches_per_epoch:
++                break
++            optimizer.zero_grad()
++            batch = batch.to(device)
++            pred = model(batch)
++            pred = pred.view(-1) if pred.size(1) == 1 else pred
++            loss = loss_fn(pred, batch.y.float())
++            loss.backward()
++            optimizer.step()
++
++        val_logits, _, val_pred_hat = test(model, val_loader, is_regression=is_regression)
++
++        val_metric = (mean_absolute_error(val_logits, val_pred_hat) if is_regression
++                      else roc_auc_score(val_pred_hat, val_logits) if len(np.unique(val_pred_hat)) > 1 else 0.5)
++
++        improved = (val_metric > best_val_metric if higher_is_better else val_metric < best_val_metric)
++        if improved:
++            best_val_metric = val_metric
++            best_model_state = copy.deepcopy(model.state_dict())
++            patience = 0
++        else:
++            patience += 1
++            if patience > early_stop_patience:
++                print(f"  Early stopped at epoch {epoch}")
++                break
++
++        if (epoch + 1) % 10 == 0:
++            print(f"  Epoch {epoch+1}: val={val_metric:.4f}")
++
++    if best_model_state:
++        model.load_state_dict(best_model_state)
++
++    train_time = time.time() - train_start
++    print(f"✅ Training completed! Best val: {best_val_metric:.6f}, time: {train_time:.2f}s")
++    return model, train_time
++
++
++def evaluate_model(model, test_loader, is_regression):
++    start_time = time.time()
++    test_logits, test_pred_hat, test_y = test(model, test_loader, is_regression=is_regression)
++    inference_time = time.time() - start_time
++
++    if is_regression:
++        metric = mean_absolute_error(test_y, test_logits)
++    else:
++        metric = roc_auc_score(test_y, test_pred_hat) if len(np.unique(test_y)) > 1 else 0.5
++    return metric, inference_time
++
++
++def main():
++    parser = argparse.ArgumentParser(description='pTNAS-Full')
++    parser.add_argument('--data_dir', type=str, required=True)
++    parser.add_argument('--space_name', type=str, required=True, choices=['mlp', 'resnet'])
++    parser.add_argument('--output_csv', type=str, required=True)
++    parser.add_argument('--device', type=str, default='cuda:0')
++    parser.add_argument('--seed', type=int, default=42)
++    parser.add_argument('--population', type=int, default=60)
++    parser.add_argument('--generations', type=int, default=15)
++    parser.add_argument('--top_k', type=int, default=15)
++    parser.add_argument('--given_time_budget', type=float, default=None)
++    parser.add_argument('--mk_ratio', type=float, default=60.0)
++    parser.add_argument('--sh_min_epochs', type=int, default=1)
++    parser.add_argument('--sh_max_epochs', type=int, default=50)
++    parser.add_argument('--eta', type=int, default=3)
++    parser.add_argument('--final_epochs', type=int, default=200)
++    parser.add_argument('--final_lr', type=float, default=0.001)
++    parser.add_argument('--final_batch_size', type=int, default=256)
++    parser.add_argument('--final_dropout', type=float, default=0.2)
++    parser.add_argument('--final_max_batches', type=int, default=20)
++    parser.add_argument('--final_early_stop', type=int, default=10)
++    args = parser.parse_args()
++
++    global device
++    device = torch.device(args.device)
++    set_seed(args.seed)
++
++    time_aware_cfg = None
++    dataset_name = os.path.basename(args.data_dir)
++
++    if args.given_time_budget is not None:
++        time_aware_cfg = resolve_time_aware_search_hparams(
++            args.given_time_budget,
++            dataset_name=dataset_name,
++            sh_min_epochs=args.sh_min_epochs,
++            eta=args.eta,
++            mk_ratio=args.mk_ratio,
++        )
++        args.population = time_aware_cfg["population"]
++        args.generations = time_aware_cfg["generations"]
++        args.top_k = time_aware_cfg["top_k"]
++
++    print("=" * 80)
++    print(f"🧬 pTNAS-Full: Single EA (pop={args.population}, gen={args.generations}, top_k={args.top_k})")
++    print("=" * 80)
++    print(f"Data: {args.data_dir}")
++    print(f"Space: {args.space_name}, Device: {args.device}")
++    if time_aware_cfg is not None:
++        profile = get_dataset_time_profile(dataset_name)
++        print(
++            "Time-aware search config: "
++            f"budget={args.given_time_budget:.2f}s, "
++            f"mk_ratio={args.mk_ratio:.0f}, "
++            f"est_selection={time_aware_cfg['est_selection_seconds']:.2f}s, "
++            f"est_sh={time_aware_cfg['est_sh_seconds']:.2f}s, "
++            f"est_search_total={time_aware_cfg['est_search_total_seconds']:.2f}s"
++        )
++        print(
++            "Dataset profile: "
++            f"proxy_eval={profile['proxy_eval_seconds']:.6f}s, "
++            f"sh_workload_unit={profile['sh_workload_seconds']:.4f}s, "
++            f"workload={time_aware_cfg['sh_workload']}"
++        )
++        print(
++            "Final-train reference: "
++            f"final_train_ref={PROFILED_FINAL_TRAIN_SECONDS:.2f}s"
++        )
++    print(
++        "Final train config: "
++        f"epochs={args.final_epochs}, lr={args.final_lr}, batch_size={args.final_batch_size}, "
++        f"dropout={args.final_dropout}, max_batches={args.final_max_batches}, early_stop={args.final_early_stop}"
++    )
++
++    table_data = TableData.load_from_dir(args.data_dir)
++    is_regression = table_data.task_type == TaskType.REGRESSION
++    print(f"Task type: {table_data.task_type}")
++
++    x_encoded = prepare_sample_batch_for_proxy(table_data, args.space_name, sample_size=256)
++    stype_encoder_dict = construct_stype_encoder_dict(default_stype_encoder_cls_kwargs)
++
++    # Step 1: Full evolutionary selection
++    print(f"\n🎯 Step 1: Full EA selection")
++    selection_start = time.time()
++    selected_models = full_ea_selection(
++        space_name=args.space_name,
++        table_data=table_data,
++        sample_batch_x=x_encoded,
++        col_stats=table_data.col_stats,
++        col_names_dict=table_data.col_names_dict,
++        stype_encoder_dict=stype_encoder_dict,
++        out_channels=1,
++        top_k=args.top_k,
++        population_size=args.population,
++        generations=args.generations,
++    )
++    selection_time = time.time() - selection_start
++    print(f"✅ Selection complete: {selection_time:.2f}s")
++
++    # Step 2: Successive Halving
++    print(f"\n🏆 Step 2: Successive Halving")
++    sh_start_time = time.time()
++    best_arch, best_val_score, best_state_dict, sh_trained_epochs = successive_halving(
++        selected_models=selected_models,
++        space_name=args.space_name,
++        table_data=table_data,
++        is_regression=is_regression,
++        max_epochs=args.sh_max_epochs,
++        min_epochs=args.sh_min_epochs,
++        eta=args.eta,
++        train_batch_size=args.final_batch_size,
++        dropout_prob=args.final_dropout,
++        train_lr=args.final_lr,
++        max_batches_per_epoch=args.final_max_batches,
++        early_stop_patience=args.final_early_stop,
++    )
++    sh_time = time.time() - sh_start_time
++    print(f"✅ Best architecture: {best_arch}, val={best_val_score:.4f}")
++    print(f"   Successive halving time: {sh_time:.2f}s")
++
++    # Step 3: Final training
++    print(f"\n🚀 Step 3: Training final model")
++    num_cols = get_num_cols(table_data)
++    stype_encoder_dict = construct_stype_encoder_dict(default_stype_encoder_cls_kwargs)
++
++    if args.space_name == 'mlp':
++        final_model = build_model(
++            space_name='mlp',
++            arch=best_arch,
++            table_data=table_data,
++            stype_encoder_dict=stype_encoder_dict,
++            dropout_prob=args.final_dropout,
++            out_channels=1,
++        )
++    else:
++        final_model = build_model(
++            space_name='resnet',
++            arch=best_arch,
++            table_data=table_data,
++            stype_encoder_dict=stype_encoder_dict,
++            dropout_prob=args.final_dropout,
++            out_channels=1,
++        )
++
++    if is_regression:
++        deactivate_dropout(final_model)
++
++    if best_state_dict is not None:
++        final_model.load_state_dict(best_state_dict)
++
++    train_loader = torch_frame.data.DataLoader(table_data.train_tf, batch_size=args.final_batch_size, shuffle=True)
++    val_loader = torch_frame.data.DataLoader(table_data.val_tf, batch_size=args.final_batch_size, shuffle=False)
++    test_loader = torch_frame.data.DataLoader(table_data.test_tf, batch_size=256, shuffle=False)
++
++    extra_final_epochs = max(0, args.final_epochs - sh_trained_epochs)
++    print(f"   Warm-starting from SH checkpoint trained for {sh_trained_epochs} epochs")
++    print(f"   Additional final-training epochs: {extra_final_epochs}")
++    if extra_final_epochs > 0:
++        final_model, train_time = train_model(
++            final_model, train_loader, val_loader, is_regression,
++            num_epochs=extra_final_epochs,
++            lr=args.final_lr,
++            max_batches_per_epoch=args.final_max_batches,
++            early_stop_patience=args.final_early_stop,
++        )
++    else:
++        train_time = 0.0
++    print(f"✅ Final training: {train_time:.2f}s")
++
++    # Step 4: Test
++    print(f"\n🧪 Step 4: Testing")
++    test_metric, inference_time = evaluate_model(final_model, test_loader, is_regression)
++    print(f"✅ Test metric: {test_metric:.4f}, inference: {inference_time:.2f}s")
++
++    total_time = selection_time + sh_time + train_time + inference_time
++
++    # Save CSV
++    csv_exists = os.path.exists(args.output_csv)
++    result_row = {
++        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
++        'dataset': os.path.basename(args.data_dir),
++        'architecture': args.space_name,
++        'selection_time_seconds': selection_time,
++        'sh_time_seconds': sh_time,
++        'final_train_time_seconds': train_time,
++        'inference_time_seconds': inference_time,
++        'total_time_seconds': total_time,
++        'best_val_metric': best_val_score,
++        'final_test_metric': test_metric,
++        'best_params': str(best_arch),
++        'metric': 'mae' if is_regression else 'roc_auc',
++        'ea_population': args.population,
++        'ea_generations': args.generations,
++        'top_k': args.top_k,
++        'winner_sh_epochs': sh_trained_epochs,
++        'final_extra_epochs': extra_final_epochs,
++    }
++    with open(args.output_csv, 'a', newline='') as f:
++        writer = csv.DictWriter(f, fieldnames=result_row.keys())
++        if not csv_exists:
++            writer.writeheader()
++        writer.writerow(result_row)
++
++    print(f"\n{'=' * 80}")
++    print(f"🎉 pTNAS-Full Complete!")
++    print(f"{'=' * 80}")
++    print(f"   Best architecture: {best_arch}")
++    print(f"   Test metric: {test_metric:.4f}")
++    print(f"   Selection time: {selection_time:.2f}s")
++    print(f"   SH time: {sh_time:.2f}s")
++    print(f"   Training time: {train_time:.2f}s")
++    print(f"   Winner SH epochs: {sh_trained_epochs}")
++    print(f"   Extra final epochs: {extra_final_epochs}")
++    print(f"   Total time: {total_time:.2f}s")
++    print(f"📁 Results: {args.output_csv}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/run.py b/aiengine/runtime/neurdbrt/model/ptnas/core/run.py
+new file mode 100644
+index 00000000..4f522169
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/run.py
+@@ -0,0 +1,201 @@
++"""One call for pTNAS-Full: budgeted search, then final training, then predict.
++
++``search_and_train`` runs the same steps as ``ptnas_full.main`` (pTProxy-scored
++evolutionary filtering -> successive halving -> warm-started final training)
++on an in-memory :class:`TableData` instead of a dataset directory, and returns
++the trained model with per-stage wall-clock times. It reuses the functions of
++``ptnas_full`` unchanged; only the module-level ``device`` is set here.
++"""
++
++from __future__ import annotations
++
++import time
++from typing import Callable, Dict, Optional
++
++import numpy as np
++import pandas as pd
++import torch
++import torch_frame.data
++
++from . import ptnas_full as pf
++from .encoders import construct_stype_encoder_dict, default_stype_encoder_cls_kwargs
++from .table_data import TableData, TaskType
++
++# pTNAS default search-time budget (T_max), in seconds
++DEFAULT_TIME_BUDGET = 10.0
++
++
++def _sync(device: torch.device) -> None:
++    if device.type == "cuda":
++        torch.cuda.synchronize(device)
++
++
++def search_and_train(
++    table_data: TableData,
++    *,
++    space_name: str = "resnet",
++    given_time_budget: Optional[float] = None,
++    dataset_name: str = "",
++    device: str = "cuda:0",
++    seed: int = 42,
++    mk_ratio: float = 60.0,
++    sh_min_epochs: int = 1,
++    sh_max_epochs: int = 50,
++    eta: int = 3,
++    final_epochs: int = 200,
++    final_lr: float = 0.001,
++    final_batch_size: int = 256,
++    final_dropout: float = 0.2,
++    final_max_batches: int = 20,
++    final_early_stop: int = 10,
++    log: Callable[..., None] = lambda *a, **k: None,
++) -> Dict:
++    """Search an architecture within ``given_time_budget`` and train it.
++
++    ``table_data`` must already be materialized. Returns a dict with the
++    trained ``model``, the chosen ``arch``, ``best_val``, the planner config
++    and ``timings`` (seconds per stage).
++    """
++    dev = torch.device(device)
++    pf.device = dev  # ptnas_full keeps the device as a module global
++    pf.set_seed(seed)
++    is_regression = table_data.task_type == TaskType.REGRESSION
++
++    budget = float(given_time_budget or DEFAULT_TIME_BUDGET)
++    cfg = pf.resolve_time_aware_search_hparams(
++        budget,
++        dataset_name=dataset_name,
++        sh_min_epochs=sh_min_epochs,
++        eta=eta,
++        mk_ratio=mk_ratio,
++    )
++    log(
++        "ptnas plan",
++        budget_s=budget,
++        space=space_name,
++        population=cfg["population"],
++        generations=cfg["generations"],
++        top_k=cfg["top_k"],
++        est_search_s=round(cfg["est_search_total_seconds"], 2),
++    )
++
++    # Step 1: pTProxy-scored evolutionary filtering
++    t0 = time.time()
++    deadline = t0 + budget  # the planner estimates the search time; the deadline enforces it
++    x_encoded = pf.prepare_sample_batch_for_proxy(table_data, space_name, sample_size=256)
++    stype_encoder_dict = construct_stype_encoder_dict(default_stype_encoder_cls_kwargs)
++    selected = pf.full_ea_selection(
++        space_name=space_name,
++        table_data=table_data,
++        sample_batch_x=x_encoded,
++        col_stats=table_data.col_stats,
++        col_names_dict=table_data.col_names_dict,
++        stype_encoder_dict=stype_encoder_dict,
++        out_channels=1,
++        top_k=cfg["top_k"],
++        population_size=cfg["population"],
++        generations=cfg["generations"],
++    )
++    _sync(dev)
++    t_filter = time.time() - t0
++
++    # Step 2: successive halving over the top-k candidates
++    t0 = time.time()
++    if len(selected) == 1:  # tiny budget: nothing to halve, the proxy's pick is trained directly
++        best_arch, best_val, best_state, sh_epochs = list(selected[0][0]), float("nan"), None, 0
++    else:
++        best_arch, best_val, best_state, sh_epochs = pf.successive_halving(
++            selected_models=selected,
++            space_name=space_name,
++            table_data=table_data,
++            is_regression=is_regression,
++            max_epochs=sh_max_epochs,
++            min_epochs=sh_min_epochs,
++            eta=eta,
++            train_batch_size=final_batch_size,
++            dropout_prob=final_dropout,
++            train_lr=final_lr,
++            max_batches_per_epoch=final_max_batches,
++            early_stop_patience=final_early_stop,
++            deadline=deadline,
++        )
++    _sync(dev)
++    t_refine = time.time() - t0
++
++    # Step 3: warm-started final training of the winner
++    t0 = time.time()
++    model = pf.build_model(
++        space_name=space_name,
++        arch=best_arch,
++        table_data=table_data,
++        stype_encoder_dict=construct_stype_encoder_dict(default_stype_encoder_cls_kwargs),
++        dropout_prob=final_dropout,
++        out_channels=1,
++    )
++    if is_regression:
++        pf.deactivate_dropout(model)
++    if best_state is not None:
++        model.load_state_dict(best_state)
++    train_loader = torch_frame.data.DataLoader(
++        table_data.train_tf, batch_size=final_batch_size, shuffle=True
++    )
++    val_loader = torch_frame.data.DataLoader(
++        table_data.val_tf, batch_size=final_batch_size, shuffle=False
++    )
++    extra_epochs = max(0, final_epochs - sh_epochs)
++    if extra_epochs > 0:
++        model, _ = pf.train_model(
++            model,
++            train_loader,
++            val_loader,
++            is_regression,
++            num_epochs=extra_epochs,
++            lr=final_lr,
++            max_batches_per_epoch=final_max_batches,
++            early_stop_patience=final_early_stop,
++        )
++    _sync(dev)
++    t_train = time.time() - t0
++
++    return {
++        "model": model,
++        "arch": list(best_arch),
++        "best_val": float(best_val),
++        "is_regression": is_regression,
++        "config": {k: v for k, v in cfg.items()},
++        "timings": {
++            "filter_s": t_filter,
++            "refine_s": t_refine,
++            "final_train_s": t_train,
++        },
++        "sh_epochs": int(sh_epochs),
++        "extra_epochs": int(extra_epochs),
++    }
++
++
++@torch.no_grad()
++def predict(
++    model: torch.nn.Module,
++    table_data: TableData,
++    df: pd.DataFrame,
++    *,
++    is_regression: bool,
++    batch_size: int = 1024,
++) -> np.ndarray:
++    """Predict ``df`` (feature columns only) with the train-set column stats.
++
++    Regression returns the raw output; binary classification returns the
++    positive-class probability (sigmoid), as ``ptnas_full.test`` does.
++    """
++    tf = table_data._train_dataset.convert_to_tensor_frame(df)
++    loader = torch_frame.data.DataLoader(tf, batch_size=batch_size, shuffle=False)
++    model.eval()
++    outs = []
++    for batch in loader:
++        out = model(batch.to(pf.device))
++        out = out.view(-1) if out.size(1) == 1 else out
++        outs.append(out.detach().cpu())
++    pred = torch.cat(outs, dim=0) if outs else torch.empty(0)
++    if not is_regression:
++        pred = torch.sigmoid(pred)
++    return pred.numpy()
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/search_algorithm/__init__.py b/aiengine/runtime/neurdbrt/model/ptnas/core/search_algorithm/__init__.py
+new file mode 100644
+index 00000000..e1cf55d9
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/search_algorithm/__init__.py
+@@ -0,0 +1,11 @@
++"""
++Search Algorithm Module
++
++This module contains various search algorithms for neural architecture search.
++"""
++
++from .ea import evolutionary_algorithm
++
++__all__ = [
++    "evolutionary_algorithm",
++]
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/search_algorithm/ea.py b/aiengine/runtime/neurdbrt/model/ptnas/core/search_algorithm/ea.py
+new file mode 100644
+index 00000000..54500de8
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/search_algorithm/ea.py
+@@ -0,0 +1,135 @@
++"""
++Evolutionary Algorithm for Neural Architecture Search
++
++This module contains the evolutionary algorithm implementation for searching
++neural network architectures using genetic operations and proxy evaluation.
++"""
++
++import random
++from typing import List, Tuple, Type
++
++from ..search_space import BaseSearchSpace
++
++
++def evolutionary_algorithm(
++        model_class: Type[BaseSearchSpace],
++        evaluate_func,
++        population_size: int = 50,
++        generations: int = 20,
++        elite_size: int = 10,
++        mutation_rate: float = 0.3,
++        allowed_architectures: List[List[int]] = None,
++) -> List[Tuple[List[int], float]]:
++    """
++    Run evolutionary algorithm to find best architectures
++
++    Args:
++        model_class: Model class that inherits from BaseSearchSpace (e.g., PTNASMLP or PTNASResNet)
++        evaluate_func: Callable function to evaluate architecture (arch: List[int]) -> float
++        population_size: Size of population
++        generations: Number of generations
++        elite_size: Number of elite individuals to keep
++        mutation_rate: Probability of mutation
++        allowed_architectures: Optional list of allowed architectures to constrain search
++
++    Returns:
++        List of (architecture, score) tuples sorted by score
++    """
++    print(f"\n🧬 Running Evolutionary Algorithm")
++    print(f"   Population size: {population_size}")
++    print(f"   Generations: {generations}")
++    print(f"   Elite size: {elite_size}")
++    print(f"   Mutation rate: {mutation_rate}")
++
++    # Assert that generations > 0 (EA requires at least 1 generation)
++    assert generations > 0, "EA requires at least 1 generation"
++
++    # Get search space choices from the model class
++    blocks_choices = model_class.blocks_choices_large
++    channel_choices = model_class.channel_choices_large
++
++    # Initialize population
++    population = []
++    for _ in range(population_size):
++        if allowed_architectures:
++            # If constrained, sample from allowed architectures
++            arch = random.choice(allowed_architectures).copy()
++        else:
++            # If not constrained, sample from full space
++            num_blocks = random.choice(blocks_choices)
++            arch = [random.choice(channel_choices) for _ in range(num_blocks)]
++        population.append(arch)
++
++    print(f"   Initialized population of {len(population)} architectures")
++
++    # Initialize tracking variables
++    best_individuals = []  # Track the best individuals across all generations
++
++    # Evolution loop
++    for generation in range(generations):
++        print(f"   Generation {generation + 1}/{generations}...")
++
++        # Evaluate population
++        current_scores = []
++        for i, arch in enumerate(population):
++            if (i + 1) % 10 == 0:
++                print(f"     Evaluating {i + 1}/{len(population)}...")
++
++            score = evaluate_func(arch)
++            current_scores.append((arch, score))
++
++        # Add current generation to best_individuals
++        best_individuals.extend(current_scores)
++
++        # Keep only the best individuals (remove duplicates and keep top ones)
++        # Convert to tuples for hashing, then back to lists
++        best_individuals_tuples = [(tuple(arch), score) for arch, score in best_individuals]
++        best_individuals_tuples = list(set(best_individuals_tuples))  # Remove duplicates
++        best_individuals_tuples.sort(key=lambda x: x[1], reverse=True)
++        best_individuals_tuples = best_individuals_tuples[:population_size]  # Keep top population_size
++        best_individuals = [(list(arch), score) for arch, score in best_individuals_tuples]
++
++        # Use current generation scores for selection
++        arch_scores = current_scores
++        arch_scores.sort(key=lambda x: x[1], reverse=True)
++
++        # Keep elite individuals (both architecture and score)
++        elite_scores = arch_scores[:elite_size]
++        elite = [arch for arch, score in elite_scores]
++
++        # Create next generation
++        new_population = elite.copy()
++
++        # Generate offspring through crossover and mutation
++        while len(new_population) < population_size:
++            # Select parents (tournament selection)
++            parent1 = random.choice(elite)
++            parent2 = random.choice(elite)
++
++            # Crossover
++            child1, child2 = model_class.crossover_architectures(parent1, parent2)
++
++            # Mutate
++            child1 = model_class.mutate_architecture(child1, mutation_rate)
++            child2 = model_class.mutate_architecture(child2, mutation_rate)
++
++            # Add children one by one to avoid exceeding population_size
++            new_population.append(child1)
++            if len(new_population) < population_size:
++                new_population.append(child2)
++
++        # Ensure exact population size
++        population = new_population[:population_size]
++
++        # Print best score
++        best_score = arch_scores[0][1]
++        print(f"     Best score: {best_score:.4f}")
++
++    # Return the best individuals across all generations
++    if best_individuals:
++        print(f"   EA complete! Best score: {best_individuals[0][1]:.4f}")
++        print(f"   Total individuals evaluated: {len(best_individuals)}")
++    else:
++        print(f"   EA complete! No evaluations performed.")
++
++    return best_individuals
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/__init__.py b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/__init__.py
+new file mode 100644
+index 00000000..ea8bc814
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/__init__.py
+@@ -0,0 +1,11 @@
++"""pTNAS search spaces used by the runtime: Space 1 (ResNet) and the MLP space.
++
++Vendored subset of pTNAS ``src/search_space``; the NAS-Bench-Tabular and
++block-mixed spaces are not needed in the engine and are left out.
++"""
++
++from .base import BaseSearchSpace
++from .mlp import PTNASMLP
++from .resnet import PTNASResNet
++
++__all__ = ["BaseSearchSpace", "PTNASMLP", "PTNASResNet"]
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/base.py b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/base.py
+new file mode 100644
+index 00000000..b5f17103
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/base.py
+@@ -0,0 +1,49 @@
++"""
++Base Search Space Class
++
++This module contains the base class for search spaces with genetic operations.
++"""
++
++from abc import ABC, abstractmethod
++from typing import List, Tuple
++
++
++class BaseSearchSpace(ABC):
++    """Base class for search spaces with genetic operations"""
++
++    # These should be defined in subclasses
++    blocks_choices: List[int] = []
++    channel_choices: List[int] = []
++    blocks_choices_large: List[int] = []
++    channel_choices_large: List[int] = []
++
++    @staticmethod
++    @abstractmethod
++    def mutate_architecture(architecture: List[int], mutation_rate: float = 0.3) -> List[int]:
++        """
++        Mutate an architecture by randomly changing some channels
++
++        Args:
++            architecture: Original architecture (list of channel sizes)
++            mutation_rate: Probability of mutating each channel
++
++        Returns:
++            Mutated architecture
++        """
++        pass
++
++    @staticmethod
++    @abstractmethod
++    def crossover_architectures(parent1: List[int], parent2: List[int]) -> Tuple[List[int], List[int]]:
++        """
++        Crossover two architectures to create two children
++
++        Args:
++            parent1: First parent architecture
++            parent2: Second parent architecture
++
++        Returns:
++            Two child architectures
++        """
++        pass
++
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/mlp.py b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/mlp.py
+new file mode 100644
+index 00000000..2ae899af
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/mlp.py
+@@ -0,0 +1,239 @@
++from __future__ import annotations
++
++from typing import Any
++
++import torch
++from torch import Tensor
++from torch.nn import (
++    BatchNorm1d,
++    Dropout,
++    LayerNorm,
++    Linear,
++    Module,
++    ReLU,
++    Sequential,
++)
++
++import torch_frame
++from torch_frame import TensorFrame, stype
++from torch_frame.data.stats import StatType
++from torch_frame.nn.encoder.stype_encoder import (
++    EmbeddingEncoder,
++    LinearEncoder,
++    StypeEncoder,
++)
++from torch_frame.nn.encoder.stypewise_encoder import StypeWiseFeatureEncoder
++from .base import BaseSearchSpace
++
++
++class PTNASMLP(Module, BaseSearchSpace):
++    r"""Modified From  torch_frame.nn.models.mlp
++        hidden_dims (list[int] | None): pTnas provided:Per-layer hidden sizes for the MLP.
++            If provided, it must have length == num_layers - 1.
++            If None, uses uniform `channels` per hidden layer (original behavior).
++    """
++
++    blocks_choices = [2, 3]
++    channel_choices = [64, 128, 256]
++
++    blocks_choices_large = [2, 3, 4]
++    channel_choices_large = [32, 64, 128, 256]
++
++    def __init__(
++            self,
++            channels: int,
++            out_channels: int,
++            num_layers: int,
++            col_stats: dict[str, dict[StatType, Any]],
++            col_names_dict: dict[torch_frame.stype, list[str]],
++            stype_encoder_dict: dict[torch_frame.stype, StypeEncoder]
++                                | None = None,
++            normalization: str | None = "layer_norm",
++            dropout_prob: float = 0.2,
++            hidden_dims: list[int] | None = None,
++    ) -> None:
++        super().__init__()
++
++        if stype_encoder_dict is None:
++            stype_encoder_dict = {
++                stype.categorical: EmbeddingEncoder(),
++                stype.numerical: LinearEncoder(),
++            }
++
++        self.encoder = StypeWiseFeatureEncoder(
++            out_channels=channels,
++            col_stats=col_stats,
++            col_names_dict=col_names_dict,
++            stype_encoder_dict=stype_encoder_dict,
++        )
++
++        # ===== z_zero: customer hidden size =====
++        if hidden_dims is not None:
++            if len(hidden_dims) != max(num_layers - 1, 0):
++                raise ValueError(
++                    f"`hidden_dims` length ({len(hidden_dims)}) "
++                    f"must equal `num_layers - 1` ({num_layers - 1})."
++                )
++            widths = hidden_dims
++        else:
++            widths = [channels] * max(num_layers - 1, 0)
++
++        self.mlp = Sequential()
++        in_dim = channels
++        for out_dim in widths:
++            self.mlp.append(Linear(in_dim, out_dim))
++            if normalization == "layer_norm":
++                self.mlp.append(LayerNorm(out_dim))
++            elif normalization == "batch_norm":
++                self.mlp.append(BatchNorm1d(out_dim))
++            self.mlp.append(ReLU())
++            self.mlp.append(Dropout(p=dropout_prob))
++            in_dim = out_dim
++
++        self.mlp.append(Linear(in_dim, out_channels))
++        # ===== pTnas done =====
++
++        self.reset_parameters()
++
++    def reset_parameters(self) -> None:
++        self.encoder.reset_parameters()
++        for param in self.mlp:
++            if hasattr(param, 'reset_parameters'):
++                param.reset_parameters()
++
++    def forward(self, tf: TensorFrame) -> Tensor:
++        r"""Transforming :class:`TensorFrame` object into output prediction.
++
++        Args:
++            tf (TensorFrame): Input :class:`TensorFrame` object.
++
++        Returns:
++            torch.Tensor: Output of shape [batch_size, out_channels].
++        """
++        x, _ = self.encoder(tf)
++
++        x = torch.mean(x, dim=1)
++
++        out = self.mlp(x)
++        return out
++
++    def forward_wo_embedding(self, x: torch.Tensor) -> torch.Tensor:
++        """pTnas
++        x: [B, channels]，this is after encoder+mean-pool
++        return: [B, out_channels]
++        """
++        return self.mlp(x)
++
++    def estimate_capacity(self, include_bias: bool = True) -> int:
++        """Head capacity (Linear params only; exclude encoder)."""
++        n = 0
++        for m in self.mlp.modules():
++            if isinstance(m, Linear):
++                n += m.in_features * m.out_features
++                if include_bias and (m.bias is not None):
++                    n += m.out_features
++        return n
++
++    @staticmethod
++    def estimate_capacity_static(hidden_dims: list[int], in_channels: int = 1,
++                                 out_channels: int = 1) -> int:
++        """Estimate MLP head capacity without constructing the full model.
++
++        Args:
++            hidden_dims: per-layer hidden sizes (length = num_layers - 1)
++            in_channels: input dimension (from encoder mean-pool)
++            out_channels: output dimension
++        """
++        n = 0
++        prev = in_channels
++        for dim in hidden_dims:
++            n += prev * dim + dim  # Linear weight + bias
++            prev = dim
++        n += prev * out_channels + out_channels  # final Linear
++        return n
++
++    @staticmethod
++    def mutate_architecture(architecture: list[int], mutation_rate: float = 0.3) -> list[int]:
++        """
++        Mutate an architecture via one of:
++        1. change_width
++        2. insert_layer
++        3. delete_layer
++
++        Args:
++            architecture: Original architecture (list of channel sizes)
++            mutation_rate: Probability of applying a mutation
++
++        Returns:
++            Mutated architecture
++        """
++        import random
++
++        mutated = architecture.copy()
++        if not mutated or random.random() >= mutation_rate:
++            return mutated
++
++        min_depth = min(PTNASMLP.blocks_choices_large)
++        max_depth = max(PTNASMLP.blocks_choices_large)
++
++        operations = ["change_width"]
++        if len(mutated) < max_depth:
++            operations.append("insert_layer")
++        if len(mutated) > min_depth:
++            operations.append("delete_layer")
++
++        operation = random.choice(operations)
++
++        if operation == "change_width":
++            idx = random.randrange(len(mutated))
++            choices = [c for c in PTNASMLP.channel_choices_large if c != mutated[idx]]
++            mutated[idx] = random.choice(choices or PTNASMLP.channel_choices_large)
++        elif operation == "insert_layer":
++            insert_idx = random.randint(0, len(mutated))
++            mutated.insert(insert_idx, random.choice(PTNASMLP.channel_choices_large))
++        else:  # delete_layer
++            delete_idx = random.randrange(len(mutated))
++            del mutated[delete_idx]
++
++        return mutated
++
++    @staticmethod
++    def crossover_architectures(parent1: list[int], parent2: list[int]) -> tuple[list[int], list[int]]:
++        """
++        Crossover two architectures to create two children
++
++        Args:
++            parent1: First parent architecture
++            parent2: Second parent architecture
++
++        Returns:
++            Two child architectures
++        """
++        import random
++
++        def build_mixed_child(target_len: int) -> list[int]:
++            child = []
++            for i in range(target_len):
++                candidates = []
++                if i < len(parent1):
++                    candidates.append(parent1[i])
++                if i < len(parent2):
++                    candidates.append(parent2[i])
++                child.append(random.choice(candidates))
++            return child
++
++        if len(parent1) != len(parent2):
++            target_lengths = [len(parent1), len(parent2)]
++            random.shuffle(target_lengths)
++            return build_mixed_child(target_lengths[0]), build_mixed_child(target_lengths[1])
++
++        # Single-point crossover
++        if len(parent1) <= 1:
++            return parent1.copy(), parent2.copy()
++        crossover_point = random.randint(1, len(parent1) - 1)
++
++        child1 = parent1[:crossover_point] + parent2[crossover_point:]
++        child2 = parent2[:crossover_point] + parent1[crossover_point:]
++
++        return child1, child2
++
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/resnet.py b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/resnet.py
+new file mode 100644
+index 00000000..cd43f30c
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/search_space/resnet.py
+@@ -0,0 +1,335 @@
++from __future__ import annotations
++
++import math
++from typing import Any
++from itertools import chain
++
++from torch import Tensor
++from torch.nn import (
++    BatchNorm1d,
++    Dropout,
++    LayerNorm,
++    Linear,
++    Module,
++    ReLU,
++    Sequential,
++)
++
++import torch_frame
++from torch_frame import TensorFrame, stype
++from torch_frame.data.stats import StatType
++from torch_frame.nn.encoder.stype_encoder import (
++    EmbeddingEncoder,
++    LinearEncoder,
++    StypeEncoder,
++)
++from torch_frame.nn.encoder.stypewise_encoder import StypeWiseFeatureEncoder
++from .base import BaseSearchSpace
++
++
++class FCResidualBlock(Module):
++    r"""Fully connected residual block.
++
++    Args:
++        in_channels (int): The number of input channels.
++        out_channels (int): The number of output channels.
++        normalization (str, optional): The type of normalization to use.
++            :obj:`layer_norm`, :obj:`batch_norm`, or :obj:`None`.
++            (default: :obj:`layer_norm`)
++        dropout_prob (float): The dropout probability (default: `0.0`, i.e.,
++            no dropout).
++    """
++
++    def __init__(
++            self,
++            in_channels: int,
++            out_channels: int,
++            normalization: str | None = "layer_norm",
++            dropout_prob: float = 0.0,
++    ) -> None:
++        super().__init__()
++        self.lin1 = Linear(in_channels, out_channels)
++        self.lin2 = Linear(out_channels, out_channels)
++        self.relu = ReLU()
++        self.dropout = Dropout(dropout_prob)
++
++        self.norm1: BatchNorm1d | LayerNorm | None
++        self.norm2: BatchNorm1d | LayerNorm | None
++        if normalization == "batch_norm":
++            self.norm1 = BatchNorm1d(out_channels)
++            self.norm2 = BatchNorm1d(out_channels)
++        elif normalization == "layer_norm":
++            self.norm1 = LayerNorm(out_channels)
++            self.norm2 = LayerNorm(out_channels)
++        else:
++            self.norm1 = self.norm2 = None
++
++        self.shortcut: Linear | None
++        if in_channels != out_channels:
++            self.shortcut = Linear(in_channels, out_channels)
++        else:
++            self.shortcut = None
++
++    def reset_parameters(self) -> None:
++        self.lin1.reset_parameters()
++        self.lin2.reset_parameters()
++        if self.norm1 is not None:
++            self.norm1.reset_parameters()
++        if self.norm2 is not None:
++            self.norm2.reset_parameters()
++        if self.shortcut is not None:
++            self.shortcut.reset_parameters()
++
++    def forward(self, x: Tensor) -> Tensor:
++        out = self.lin1(x)
++        out = self.norm1(out) if self.norm1 else out
++        out = self.relu(out)
++        out = self.dropout(out)
++
++        out = self.lin2(out)
++        out = self.norm2(out) if self.norm2 else out
++        out = self.relu(out)
++        out = self.dropout(out)
++
++        if self.shortcut is not None:
++            x = self.shortcut(x)
++
++        out = out + x
++
++        return out
++
++
++class PTNASResNet(Module, BaseSearchSpace):
++    r"""pTnas:  Modified from from torch_frame.nn.models.resnet
++        block_widths (list[int] | None):each residual block width，
++        length must == num_layers. if it == None，then use `channels`。
++    """
++    blocks_choices = [2, 3]
++    channel_choices = [64, 128, 256]
++
++    blocks_choices_large = [2, 3, 4]
++    channel_choices_large = [32, 64, 128, 256]
++
++    blocks_choices_xlarge = [2, 3, 4, 5, 6]
++    channel_choices_xlarge = [32, 64, 128, 256]
++
++    def __init__(
++            self,
++            channels: int,
++            out_channels: int,
++            num_layers: int,
++            col_stats: dict[str, dict[StatType, Any]],
++            col_names_dict: dict[torch_frame.stype, list[str]],
++            stype_encoder_dict: dict[torch_frame.stype, StypeEncoder]
++                                | None = None,
++            normalization: str | None = "layer_norm",
++            dropout_prob: float = 0.2,
++
++            block_widths: list[int] | None = None,  # ← pTnas added
++    ) -> None:
++        super().__init__()
++
++        if stype_encoder_dict is None:
++            stype_encoder_dict = {
++                stype.categorical: EmbeddingEncoder(),
++                stype.numerical: LinearEncoder(),
++            }
++
++        self.encoder = StypeWiseFeatureEncoder(
++            out_channels=channels,
++            col_stats=col_stats,
++            col_names_dict=col_names_dict,
++            stype_encoder_dict=stype_encoder_dict,
++        )
++
++        num_cols = sum(
++            [len(col_names) for col_names in col_names_dict.values()])
++        in_channels = channels * num_cols
++
++        # ===== pTnas =====
++        self.pre_backbone_dim = in_channels  # = channels * num_cols
++
++        if block_widths is not None:
++            if len(block_widths) != num_layers:
++                raise ValueError(
++                    f"`block_widths` length ({len(block_widths)}) "
++                    f"must equal `num_layers` ({num_layers})."
++                )
++            widths = list(block_widths)
++        else:
++            widths = [channels] * num_layers
++
++        # connect residual blocks：1st: in_channels -> widths[0]，following connected thereby
++        blocks = []
++        cur_in = in_channels
++        for out_dim in widths:
++            blocks.append(FCResidualBlock(
++                cur_in, out_dim,
++                normalization=normalization,
++                dropout_prob=dropout_prob,
++            ))
++            cur_in = out_dim
++        self.backbone = Sequential(*blocks)
++
++        # pTnas: decoder fit last block width, here the channels is already the final demision.
++        channels = widths[-1]
++        # ==========================
++
++        self.decoder = Sequential(
++            LayerNorm(channels),
++            ReLU(),
++            Linear(channels, out_channels),
++        )
++
++        self.reset_parameters()
++
++    def reset_parameters(self) -> None:
++        self.encoder.reset_parameters()
++        for block in self.backbone:
++            block.reset_parameters()
++        self.decoder[0].reset_parameters()
++        self.decoder[-1].reset_parameters()
++
++    def forward(self, tf: TensorFrame) -> Tensor:
++        r"""Transforming :class:`TensorFrame` object into output prediction.
++
++        Args:
++            tf (TensorFrame): Input :class:`TensorFrame` object.
++
++        Returns:
++            torch.Tensor: Output of shape [batch_size, out_channels].
++        """
++        x, _ = self.encoder(tf)
++
++        # Flattening the encoder output
++        x = x.view(x.size(0), math.prod(x.shape[1:]))
++
++        x = self.backbone(x)
++        out = self.decoder(x)
++        return out
++
++    def forward_wo_embedding(self, x: Tensor) -> Tensor:
++        """ pTnas
++        x: [B, self.pre_backbone_dim]，this is dimension after encoder+flatten
++        return: [B, out_channels]
++        """
++        x = self.backbone(x)
++        return self.decoder(x)
++
++    def estimate_capacity(self, include_bias: bool = True) -> int:
++        """Head capacity (Linear params only; exclude encoder)."""
++        n = 0
++        for m in chain(self.backbone.modules(), self.decoder.modules()):
++            if isinstance(m, Linear):
++                n += m.in_features * m.out_features
++                if include_bias and (m.bias is not None):
++                    n += m.out_features
++        return n
++
++    @staticmethod
++    def estimate_capacity_static(block_widths: list[int], in_channels: int = 1,
++                                 out_channels: int = 1) -> int:
++        """Estimate ResNet backbone+decoder capacity without constructing the full model.
++
++        Args:
++            block_widths: per-block widths (length = num_layers)
++            in_channels: input dimension (from encoder flatten = channels * num_cols)
++            out_channels: output dimension
++        """
++        n = 0
++        cur_in = in_channels
++        for out_dim in block_widths:
++            # FCResidualBlock: lin1 + lin2 + optional shortcut
++            n += cur_in * out_dim + out_dim      # lin1
++            n += out_dim * out_dim + out_dim      # lin2
++            if cur_in != out_dim:
++                n += cur_in * out_dim + out_dim   # shortcut
++            cur_in = out_dim
++        # decoder: Linear(channels -> out_channels)
++        n += cur_in * out_channels + out_channels
++        return n
++
++    @staticmethod
++    def mutate_architecture(architecture: list[int], mutation_rate: float = 0.3) -> list[int]:
++        """
++        Mutate an architecture via one of:
++        1. change_width
++        2. insert_layer
++        3. delete_layer
++
++        Args:
++            architecture: Original architecture (list of channel sizes)
++            mutation_rate: Probability of applying a mutation
++
++        Returns:
++            Mutated architecture
++        """
++        import random
++
++        mutated = architecture.copy()
++        if not mutated or random.random() >= mutation_rate:
++            return mutated
++
++        min_depth = min(PTNASResNet.blocks_choices_large)
++        max_depth = max(PTNASResNet.blocks_choices_large)
++
++        operations = ["change_width"]
++        if len(mutated) < max_depth:
++            operations.append("insert_layer")
++        if len(mutated) > min_depth:
++            operations.append("delete_layer")
++
++        operation = random.choice(operations)
++
++        if operation == "change_width":
++            idx = random.randrange(len(mutated))
++            choices = [c for c in PTNASResNet.channel_choices_large if c != mutated[idx]]
++            mutated[idx] = random.choice(choices or PTNASResNet.channel_choices_large)
++        elif operation == "insert_layer":
++            insert_idx = random.randint(0, len(mutated))
++            mutated.insert(insert_idx, random.choice(PTNASResNet.channel_choices_large))
++        else:  # delete_layer
++            delete_idx = random.randrange(len(mutated))
++            del mutated[delete_idx]
++
++        return mutated
++
++    @staticmethod
++    def crossover_architectures(parent1: list[int], parent2: list[int]) -> tuple[list[int], list[int]]:
++        """
++        Crossover two architectures to create two children
++
++        Args:
++            parent1: First parent architecture
++            parent2: Second parent architecture
++
++        Returns:
++            Two child architectures
++        """
++        import random
++
++        def build_mixed_child(target_len: int) -> list[int]:
++            child = []
++            for i in range(target_len):
++                candidates = []
++                if i < len(parent1):
++                    candidates.append(parent1[i])
++                if i < len(parent2):
++                    candidates.append(parent2[i])
++                child.append(random.choice(candidates))
++            return child
++
++        if len(parent1) != len(parent2):
++            target_lengths = [len(parent1), len(parent2)]
++            random.shuffle(target_lengths)
++            return build_mixed_child(target_lengths[0]), build_mixed_child(target_lengths[1])
++
++        # Single-point crossover
++        if len(parent1) <= 1:
++            return parent1.copy(), parent2.copy()
++        crossover_point = random.randint(1, len(parent1) - 1)
++
++        child1 = parent1[:crossover_point] + parent2[crossover_point:]
++        child2 = parent2[:crossover_point] + parent1[crossover_point:]
++
++        return child1, child2
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/core/table_data.py b/aiengine/runtime/neurdbrt/model/ptnas/core/table_data.py
+new file mode 100644
+index 00000000..e5130fa9
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/core/table_data.py
+@@ -0,0 +1,224 @@
++import os
++import pandas as pd
++from dataclasses import dataclass
++from enum import Enum
++import pickle
++
++import torch_frame
++from torch_frame import stype
++
++from typing import Union, Optional, Dict
++from torch_frame.config import (
++    ImageEmbedderConfig,
++    TextEmbedderConfig,
++    TextTokenizerConfig,
++)
++
++TextEmbedderCFG = Optional[TextEmbedderConfig]
++TextTokenizerCFG = Union[dict[str, TextTokenizerConfig],
++                         TextTokenizerConfig, None]
++ImageEmbedderCFG = Union[dict[str, ImageEmbedderConfig],
++                         ImageEmbedderConfig, None]
++
++class TaskType(Enum):
++    """Local stand-in for ``relbench.base.TaskType`` (same member names), so
++    the runtime does not depend on relbench."""
++
++    REGRESSION = "regression"
++    BINARY_CLASSIFICATION = "binary_classification"
++    MULTICLASS_CLASSIFICATION = "multiclass_classification"
++    MULTILABEL_CLASSIFICATION = "multilabel_classification"
++    LINK_PREDICTION = "link_prediction"
++
++
++DEFAULT_COL_DICT_NAME = "col_types.pkl"
++ColTypeDictHint = Union[Dict[str, Dict[str, stype]], Dict[str, stype]]
++
++
++def load_col_types(
++        cache_path: str,
++        file_name: str = DEFAULT_COL_DICT_NAME
++) -> ColTypeDictHint:
++    """
++    Load the column types from the cache.
++    :param cache_path: The path to the cache file.
++    :return: A dictionary of column types.
++    """
++    path = os.path.join(cache_path, file_name)
++    col_type = pickle.load(open(path, "rb"))
++    return col_type
++
++
++def save_col_types(
++        cache_path: str,
++        col_type_dict: ColTypeDictHint,
++        file_name: str = DEFAULT_COL_DICT_NAME
++) -> None:
++    """
++    Save the column types to the cache.
++    :param cache_path: The path to the cache file.
++    :param col_type: A dictionary of column types.
++    """
++    path = os.path.join(cache_path, file_name)
++    pickle.dump(col_type_dict, open(path, "wb"))
++
++
++@dataclass
++class TableData(object):
++    train_df: pd.DataFrame
++    val_df: pd.DataFrame
++    test_df: pd.DataFrame
++    col_to_stype: Dict[str, stype]
++    target_col: str
++    task_type: TaskType
++
++    def __post_init__(self):
++        self.is_materialize = False
++
++    def materilize(
++            self,
++            col_to_sep: Optional[dict[str, Optional[str]]] = None,
++            col_to_text_embedder_cfg: Optional[TextEmbedderCFG] = None,
++            col_to_text_tokenizer_cfg: TextEmbedderCFG = None,
++            col_to_image_embedder_cfg: TextTokenizerCFG = None,
++            col_to_time_format: ImageEmbedderCFG = None,
++    ):
++        if self.is_materialize:
++            return
++
++        train_dataset = torch_frame.data.Dataset(
++            df=self.train_df,
++            col_to_stype=self.col_to_stype,
++            target_col=self.target_col,
++            col_to_sep=col_to_sep,
++            col_to_text_embedder_cfg=col_to_text_embedder_cfg,
++            col_to_text_tokenizer_cfg=col_to_text_tokenizer_cfg,
++            col_to_image_embedder_cfg=col_to_image_embedder_cfg,
++            col_to_time_format=col_to_time_format,
++        ).materialize()
++
++        # kept so rows to predict can be converted with the train stats
++        self._train_dataset = train_dataset
++        self._train_tf = train_dataset.tensor_frame
++        self._col_stats = train_dataset.col_stats
++        self._val_tf = train_dataset.convert_to_tensor_frame(
++            self.val_df)
++        self._test_tf = train_dataset.convert_to_tensor_frame(
++            self.test_df)
++
++        self.is_materialize = True
++
++    def save_to_dir(
++            self,
++            dir_path: str
++    ):
++        if not os.path.exists(dir_path):
++            os.makedirs(dir_path, exist_ok=True)
++
++        train_df_path = os.path.join(dir_path, "train.csv")
++        val_df_path = os.path.join(dir_path, "val.csv")
++        test_df_path = os.path.join(dir_path, "test.csv")
++        self.train_df.to_csv(train_df_path, index=False)
++        self.val_df.to_csv(val_df_path, index=False)
++        self.test_df.to_csv(test_df_path, index=False)
++        save_col_types(dir_path, self.col_to_stype)
++
++        with open(os.path.join(dir_path, "target_col.txt"), "w") as f:
++            f.write(self.target_col + "\n")
++            f.write(self.task_type.name + "\n")
++
++        # check if is materialize
++        if self.is_materialize:
++            # save the tensorframe
++            train_tf_path = os.path.join(dir_path, "train_tf.pt")
++            val_tf_path = os.path.join(dir_path, "val_tf.pt")
++            test_tf_path = os.path.join(dir_path, "test_tf.pt")
++            torch_frame.save(self.train_tf, self.col_stats, train_tf_path)
++            torch_frame.save(self.val_tf, None, path=val_tf_path)
++            torch_frame.save(self.test_tf, None, path=test_tf_path)
++
++    @staticmethod
++    def load_from_dir(
++            dir_path: str,
++    ):
++
++        train_df_path = os.path.join(dir_path, "train.csv")
++        val_df_path = os.path.join(dir_path, "val.csv")
++        test_df_path = os.path.join(dir_path, "test.csv")
++        train_df = pd.read_csv(train_df_path, index_col=False)
++        val_df = pd.read_csv(val_df_path, index_col=False)
++        test_df = pd.read_csv(test_df_path, index_col=False)
++        col_to_stype = load_col_types(dir_path)
++        with open(os.path.join(dir_path, "target_col.txt"), "r") as f:
++            target_col = f.readline().strip()
++            task_type = TaskType[f.readline().strip()]
++
++        table_data = TableData(
++            train_df=train_df,
++            val_df=val_df,
++            test_df=test_df,
++            col_to_stype=col_to_stype,
++            target_col=target_col,
++            task_type=task_type,
++        )
++
++        # check if there is train_tf.pt or others
++        train_tf_path = os.path.join(dir_path, "train_tf.pt")
++        val_tf_path = os.path.join(dir_path, "val_tf.pt")
++        test_tf_path = os.path.join(dir_path, "test_tf.pt")
++        if os.path.exists(train_tf_path):
++            assert os.path.exists(val_tf_path)
++            assert os.path.exists(test_tf_path)
++
++            table_data.is_materialize = True
++            # update the train_tf, val_tf, test_tf, col_stats
++            table_data._train_tf, table_data._col_stats = torch_frame.load(
++                path=train_tf_path)
++            table_data._val_tf, _ = torch_frame.load(path=val_tf_path)
++            table_data._test_tf, _ = torch_frame.load(path=test_tf_path)
++            print(f" ==> load material dataset from {dir_path}")
++        else:
++            table_data.is_materialize = False
++            print(
++                f" ==> load raw dataset from {dir_path}, need material first")
++        return table_data
++
++    @property
++    def train_tf(self):
++        if not self.is_materialize:
++            raise ValueError(
++                "The tensor frame is not materialized. Please call materilize() first."
++            )
++        return self._train_tf
++
++    @property
++    def val_tf(self):
++        if not self.is_materialize:
++            raise ValueError(
++                "The tensor frame is not materialized. Please call materilize() first."
++            )
++        return self._val_tf
++
++    @property
++    def test_tf(self):
++        if not self.is_materialize:
++            raise ValueError(
++                "The tensor frame is not materialized. Please call materilize() first."
++            )
++        return self._test_tf
++
++    @property
++    def col_stats(self):
++        if not self.is_materialize:
++            raise ValueError(
++                "The tensor frame is not materialized. Please call materilize() first."
++            )
++        return self._col_stats
++
++    @property
++    def col_names_dict(self):
++        if not self.is_materialize:
++            raise ValueError(
++                "The tensor frame is not materialized. Please call materilize() first."
++            )
++        return self.train_tf.col_names_dict
+diff --git a/aiengine/runtime/neurdbrt/model/ptnas/stateful.py b/aiengine/runtime/neurdbrt/model/ptnas/stateful.py
+new file mode 100644
+index 00000000..3f90149a
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/ptnas/stateful.py
+@@ -0,0 +1,173 @@
++"""Stateful pTNAS for the streaming engine path.
++
++The DB engine streams a ``PREDICT ... TRAIN ptnas`` in two phases, as it does
++for TabPFN:
++
++1. **train phase**: the labelled rows arrive -> :meth:`StatefulPTNAS.fit` fits
++   the type-aware preprocessor, splits a validation set off, runs the
++   budgeted pTNAS search and trains the chosen architecture;
++2. **inference phase**: rows to predict arrive in batches ->
++   :meth:`StatefulPTNAS.predict_batch`.
++
++Both physical PREDICT implementations share one preprocessor
++(:class:`~neurdbrt.model.tabpfn.preprocess.TabularPreprocessor`), so they see
++the same features: its numeric block becomes torch_frame numerical columns and
++its categorical codes become torch_frame categorical columns.
++"""
++
++from __future__ import annotations
++
++import time
++from typing import Dict, List, Optional, Sequence
++
++import numpy as np
++import pandas as pd
++from torch_frame import stype
++
++from ..tabpfn.model import BINARY, REGRESSION
++from ..tabpfn.preprocess import TabularPreprocessor
++from .core.run import DEFAULT_TIME_BUDGET, predict, search_and_train
++from .core.baselines import select_search_fn
++from .core.table_data import TableData, TaskType
++
++
++class StatefulPTNAS:
++    def __init__(
++        self,
++        target_col: str,
++        task_type: str = REGRESSION,
++        *,
++        feature_names: Optional[Sequence[str]] = None,
++        stype_hints: Optional[Dict[str, str]] = None,
++        id_cols: Sequence[str] = (),
++        device: str = "cuda:0",
++        search_budget: Optional[float] = None,
++        space_name: str = "resnet",
++        seed: int = 42,
++        val_ratio: float = 0.2,
++        log=lambda *a, **k: None,
++    ):
++        self.target_col = target_col
++        self.task_type = task_type
++        self.feature_names = list(feature_names) if feature_names is not None else None
++        self.device = device
++        self.search_budget = float(search_budget or DEFAULT_TIME_BUDGET)
++        self.space_name = space_name
++        self.seed = seed
++        self.val_ratio = val_ratio
++        self._log = log
++
++        self._pre = TabularPreprocessor(stype_hints=stype_hints, id_cols=id_cols)
++        self._table: Optional[TableData] = None
++        self._model = None
++        self._cols: List[str] = []
++        self._cat_cols: List[str] = []
++        self.n_train = 0
++        self.n_val = 0
++        self.report: Dict = {}
++
++    # -- train phase ----------------------------------------------------------
++
++    def fit(self, feat_df: pd.DataFrame, y: Sequence) -> "StatefulPTNAS":
++        t0 = time.time()
++        y_arr = self._coerce_target(pd.Series(list(y))).to_numpy()
++        context = feat_df.copy()
++        context[self.target_col] = y_arr
++        self._pre.fit(context, self.target_col)
++
++        df = self._to_frame(feat_df)
++        df[self.target_col] = y_arr
++
++        rng = np.random.default_rng(self.seed)
++        perm = rng.permutation(len(df))
++        n_val = max(1, int(round(self.val_ratio * len(df))))
++        val_df = df.iloc[perm[:n_val]].reset_index(drop=True)
++        train_df = df.iloc[perm[n_val:]].reset_index(drop=True)
++
++        col_to_stype = {c: stype.numerical for c in self._cols}
++        col_to_stype.update({c: stype.categorical for c in self._cat_cols})
++        # the target is numerical for both tasks: 0/1 labels stay 0/1
++        col_to_stype[self.target_col] = stype.numerical
++
++        self._table = TableData(
++            train_df=train_df,
++            val_df=val_df,
++            test_df=val_df,  # unused: rows to predict come in the inference phase
++            col_to_stype=col_to_stype,
++            target_col=self.target_col,
++            task_type=(
++                TaskType.REGRESSION
++                if self.task_type == REGRESSION
++                else TaskType.BINARY_CLASSIFICATION
++            ),
++        )
++        self._table.materilize()
++        t_prep = time.time() - t0
++
++        # experiment baselines can replace the search step (see core.baselines)
++        out = select_search_fn(search_and_train)(
++            self._table,
++            space_name=self.space_name,
++            given_time_budget=self.search_budget,
++            device=self.device,
++            seed=self.seed,
++            log=self._log,
++        )
++        self._model = out["model"]
++        self._is_regression = out["is_regression"]
++        self.n_train, self.n_val = len(train_df), len(val_df)
++        self.report = {
++            "strategy": out.get("strategy", "ptnas"),
++            "arch": out["arch"],
++            "best_val": out["best_val"],
++            "search_budget_s": self.search_budget,
++            "population": out["config"]["population"],
++            "generations": out["config"]["generations"],
++            "top_k": out["config"]["top_k"],
++            "sh_epochs": out["sh_epochs"],
++            "extra_epochs": out["extra_epochs"],
++            "prep_s": t_prep,
++            **out["timings"],
++        }
++        return self
++
++    # -- inference phase ------------------------------------------------------
++
++    def predict_batch(self, feat_df: pd.DataFrame) -> np.ndarray:
++        if self._model is None or self._table is None:
++            raise RuntimeError("StatefulPTNAS.predict_batch called before fit")
++        return predict(
++            self._model,
++            self._table,
++            self._to_frame(feat_df),
++            is_regression=self._is_regression,
++        )
++
++    # -- helpers --------------------------------------------------------------
++
++    def _to_frame(self, feat_df: pd.DataFrame) -> pd.DataFrame:
++        X = self._pre.transform(feat_df)
++        names = list(self._pre._feature_names)
++        cat_idx = set(self._pre._categorical_indices)
++        self._cols = [n for i, n in enumerate(names) if i not in cat_idx]
++        self._cat_cols = [n for i, n in enumerate(names) if i in cat_idx]
++        df = pd.DataFrame(X, columns=names)
++        for c in self._cat_cols:
++            # category codes (-1 = unseen) as integers for torch_frame
++            df[c] = df[c].astype(int)
++        return df
++
++    def _coerce_target(self, y: pd.Series) -> pd.Series:
++        if self.task_type == REGRESSION:
++            return pd.to_numeric(y, errors="coerce").astype(float)
++        num = pd.to_numeric(y, errors="coerce")
++        if num.notna().all():
++            return num.astype(float)
++        return y.astype("category").cat.codes.astype(float)
++
++    @property
++    def n_context(self) -> int:
++        return self.n_train + self.n_val
++
++
++__all__ = ["StatefulPTNAS", "BINARY", "REGRESSION"]
+diff --git a/aiengine/runtime/neurdbrt/model/typed.py b/aiengine/runtime/neurdbrt/model/typed.py
+new file mode 100644
+index 00000000..a37bbfc6
+--- /dev/null
++++ b/aiengine/runtime/neurdbrt/model/typed.py
+@@ -0,0 +1,61 @@
++"""Shared conventions for typed, in-process PREDICT models.
++
++``PREDICT`` is one logical operator with several physical implementations.
++The *typed, in-process* ones receive the typed payload (label first, then the
++features, TAB-separated, SQL NULL = empty field) and keep their fitted state
++in the engine's process-local session store rather than in the model tables:
++
++- ``tabpfn``: in-context tabular foundation model (no training);
++- ``ptnas``:  budgeted architecture search, then training of the chosen model.
++
++Both follow the same labelling rule: a row whose target is SQL NULL is a
++*prediction-only* row. It is excluded from the context / training data and is
++only scored in the inference phase. Callers therefore express a train/test
++split in SQL by nulling the target of the rows to be predicted.
++"""
++
++from __future__ import annotations
++
++from typing import List, Sequence, Tuple
++
++TYPED_INPROCESS_MODELS = ("tabpfn", "ptnas")
++
++
++def is_typed_inprocess(model_name: str) -> bool:
++    return model_name in TYPED_INPROCESS_MODELS
++
++
++def split_labelled(
++    rows: Sequence[Sequence], labels: Sequence
++) -> Tuple[List[Sequence], List, int]:
++    """Keep only rows with a non-NULL label.
++
++    Returns ``(rows, labels, n_prediction_only)``. A NULL label arrives as an
++    empty field (``""``) in the typed payload.
++    """
++    kept_rows: List[Sequence] = []
++    kept_labels: List = []
++    for row, label in zip(rows, labels):
++        if label is None or (isinstance(label, str) and label.strip() == ""):
++            continue
++        kept_rows.append(row)
++        kept_labels.append(label)
++    return kept_rows, kept_labels, len(rows) - len(kept_rows)
++
++
++def record_stage(model: str, stage: str, **fields) -> None:
++    """Append one JSON line of per-stage timing to ``$NEURDB_STAGE_LOG``.
++
++    Used by experiment drivers to break a PREDICT's end-to-end time into its
++    stages; a no-op when the variable is unset.
++    """
++    import json
++    import os
++    import time
++
++    path = os.environ.get("NEURDB_STAGE_LOG")
++    if not path:
++        return
++    rec = {"ts": time.time(), "model": model, "stage": stage, **fields}
++    with open(path, "a") as f:
++        f.write(json.dumps(rec, default=str) + "\n")

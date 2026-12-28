@@ -1,0 +1,860 @@
+diff --git a/aiengine/runtime/neurdbrt/app/setup.py b/aiengine/runtime/neurdbrt/app/setup.py
+index d6af302c..467efa49 100644
+--- a/aiengine/runtime/neurdbrt/app/setup.py
++++ b/aiengine/runtime/neurdbrt/app/setup.py
+@@ -6,6 +6,7 @@ import numpy as np
+ from neurdbrt.config import DEVICE
+ from neurdbrt.dataloader import StreamingDataSet
+ from neurdbrt.model import build_model
++from neurdbrt.model.typed import is_typed_inprocess
+ from neurdbrt.repo import ModelRepository
+ 
+ Error = Optional[str]
+@@ -18,14 +19,15 @@ class Setup:
+         libsvm_data: StreamingDataSet,
+         args: argparse.Namespace,
+         db: ModelRepository,
+-        tabpfn_cfg: Optional[dict] = None,
++        typed_cfg: Optional[dict] = None,
+     ) -> None:
+         self._model_name = model_name
+         self.libsvm_data = libsvm_data
+         self._args = args
+         self._db = db
+-        # for the in-context "tabpfn" model: {task_type, stype_hints, id_cols}
+-        self._tabpfn_cfg = tabpfn_cfg or {}
++        # for typed in-process models (tabpfn, ptnas):
++        # {task_type, stype_hints, id_cols[, search_budget]}
++        self._typed_cfg = typed_cfg or {}
+ 
+     async def train(
+         self,
+@@ -44,8 +46,8 @@ class Setup:
+             self._args.nfeat = nfeat
+ 
+             builder = build_model(self._model_name, self._args)
+-            if self._model_name == "tabpfn":
+-                builder.configure(**self._tabpfn_cfg)
++            if is_typed_inprocess(self._model_name):
++                builder.configure(**self._typed_cfg)
+             await builder.train(
+                 self.libsvm_data,
+                 self.libsvm_data,
+@@ -58,9 +60,9 @@ class Setup:
+                 target_name,
+             )
+ 
+-            if self._model_name == "tabpfn":
+-                # in-context model: cache the fitted context in-process keyed by
+-                # a synthetic model_id (no gradient model to persist to the DB).
++            if is_typed_inprocess(self._model_name):
++                # typed in-process model: keep the fitted state in-process keyed
++                # by a synthetic model_id (nothing is persisted to the DB).
+                 from neurdbrt.model.tabpfn import session_store
+ 
+                 model_id = session_store.new_model_id()
+@@ -139,13 +141,13 @@ class Setup:
+             self.libsvm_data.setup_for_inference_task(inf_batch_num)
+ 
+             builder = build_model(self._model_name, self._args)
+-            if self._model_name == "tabpfn":
++            if is_typed_inprocess(self._model_name):
+                 from neurdbrt.model.tabpfn import session_store
+ 
+                 cached = session_store.get(model_id)
+                 if cached is None:
+                     return [], (
+-                        f"tabpfn context for model_id={model_id} not found "
++                        f"{self._model_name} state for model_id={model_id} not found "
+                         f"(train phase did not run on this engine process)"
+                     )
+                 builder.model = cached
+diff --git a/aiengine/runtime/neurdbrt/model/tabpfn/builder.py b/aiengine/runtime/neurdbrt/model/tabpfn/builder.py
+index 2e9f2a62..567f640b 100644
+--- a/aiengine/runtime/neurdbrt/model/tabpfn/builder.py
++++ b/aiengine/runtime/neurdbrt/model/tabpfn/builder.py
+@@ -32,6 +32,7 @@ from neurdbrt.dataloader import StreamingDataSet
+ from neurdbrt.log import logger
+ 
+ from ..base import BuilderBase
++from ..typed import record_stage, split_labelled
+ from .model import REGRESSION, TabPFNPredictor
+ from .runner import run_tabular_task
+ from .stateful import StatefulTabPFN
+@@ -101,10 +102,16 @@ class TabPFNModelBuilder(BuilderBase):
+         await self._drain(val_loader, eva_batch_num)
+         await self._drain(test_loader, test_batch_num)
+ 
++        # rows with a NULL target are prediction-only: keep them out of the context
++        rows, labels, n_prediction_only = split_labelled(rows, labels)
++        if not rows:
++            raise ValueError("TabPFN context is empty: every row has a NULL target")
++
+         feat_df = pd.DataFrame(rows, columns=feature_names)
+         log.info(
+             "context collected",
+             n_context=len(feat_df),
++            n_prediction_only=n_prediction_only,
+             n_features=len(feature_names),
+             task_type=self._task_type,
+         )
+@@ -120,11 +127,19 @@ class TabPFNModelBuilder(BuilderBase):
+         stateful.fit_context(feat_df, labels)
+         self._model = stateful
+ 
++        elapsed = time.time() - start
+         log.info(
+             "context fitted",
+             n_context=stateful.n_context,
+             col_to_stype=stateful.col_to_stype,
+-            elapsed_s=round(time.time() - start, 2),
++            elapsed_s=round(elapsed, 2),
++        )
++        record_stage(
++            "tabpfn",
++            "train",
++            total_s=elapsed,
++            n_labelled=stateful.n_context,
++            n_prediction_only=n_prediction_only,
+         )
+ 
+     async def _drain(self, loader: StreamingDataSet, n: int):
+@@ -178,10 +193,10 @@ class TabPFNModelBuilder(BuilderBase):
+             if batch_idx + 1 == inf_batch_num:
+                 break
+ 
+-        log.info(
+-            "inference end",
+-            batches=batch_idx + 1,
+-            elapsed_s=round(time.time() - start, 2),
++        elapsed = time.time() - start
++        log.info("inference end", batches=batch_idx + 1, elapsed_s=round(elapsed, 2))
++        record_stage(
++            "tabpfn", "inference", n=sum(len(p) for p in all_preds), total_s=elapsed
+         )
+         return all_preds
+ 
+diff --git a/aiengine/runtime/neurdbrt/model/tabpfn/model.py b/aiengine/runtime/neurdbrt/model/tabpfn/model.py
+index 6fe75035..c62a415d 100644
+--- a/aiengine/runtime/neurdbrt/model/tabpfn/model.py
++++ b/aiengine/runtime/neurdbrt/model/tabpfn/model.py
+@@ -15,6 +15,7 @@ environments without them (the call sites raise a clear error instead).
+ 
+ from __future__ import annotations
+ 
++import os
+ from typing import List, Optional, Sequence
+ 
+ import numpy as np
+@@ -57,6 +58,9 @@ class TabPFNPredictor:
+         self.max_train_samples = max_train_samples
+         self.batch_size = batch_size
+         self.random_state = random_state
++        # Point estimate for regression: TabPFN's default is the posterior mean;
++        # "median" minimizes MAE. Set via NEURDB_TABPFN_OUTPUT (mean|median).
++        self.output_type = os.environ.get("NEURDB_TABPFN_OUTPUT", "mean")
+         self._model = None
+ 
+     def _build(self):
+@@ -69,6 +73,15 @@ class TabPFNPredictor:
+             ) from e
+ 
+         kwargs = {"device": self.device}
++        # NEURDB_TABPFN_PRECISION=float32 disables mixed precision.  With the
++        # default ("auto", fp16 autocast on GPU) a row's prediction depends
++        # slightly on the other rows of its batch, so filtering the rows to
++        # predict (PREDICT pushdown) would perturb the predictions.
++        prec = os.environ.get("NEURDB_TABPFN_PRECISION", "auto")
++        if prec != "auto":
++            import torch
++
++            kwargs["inference_precision"] = getattr(torch, prec)
+         if self.model_path:
+             kwargs["model_path"] = self.model_path
+         if self.categorical_indices:
+@@ -96,7 +109,7 @@ class TabPFNPredictor:
+         for i in range(0, X.shape[0], self.batch_size):
+             xb = X[i : i + self.batch_size]
+             if self.task_type == REGRESSION:
+-                out.append(np.asarray(self._model.predict(xb)))
++                out.append(np.asarray(self._model.predict(xb, output_type=self.output_type)))
+             else:
+                 out.append(np.asarray(self._model.predict_proba(xb))[:, 1])
+         if not out:
+diff --git a/aiengine/runtime/server.py b/aiengine/runtime/server.py
+index 47b1033d..b38f090f 100644
+--- a/aiengine/runtime/server.py
++++ b/aiengine/runtime/server.py
+@@ -21,6 +21,7 @@ from neurdbrt.cache import Bufferkey, ContextStates, DataCache, LibSvmDataDispat
+ from neurdbrt.config import parse_config_arguments
+ from neurdbrt.hook import exec_hooks_on_start, register_hooks
+ from neurdbrt.log import configure_logging, logger
++from neurdbrt.model.typed import is_typed_inprocess
+ from neurdbrt.repo import ModelRepository
+ from quart import Quart, current_app, g, websocket
+ 
+@@ -163,28 +164,32 @@ async def on_ack_result(data: dict):
+     logger.debug(f"Ack result received")
+ 
+ 
+-def _tabpfn_cfg_from_task(data: dict) -> dict:
+-    """Build the tabpfn builder config (task type + per-column stype hints) from
+-    the task spec. ``colTypes`` is a comma-separated list of Postgres type names
++def _typed_cfg_from_task(data: dict) -> dict:
++    """Build the config of a typed in-process model (tabpfn / ptnas) from the
++    task spec: task type + per-column stype hints, and for ptnas the search
++    budget. ``colTypes`` is a comma-separated list of Postgres type names
+     aligned with ``features`` (derived from the tupdesc on the DB side)."""
+     from neurdbrt.model.tabpfn import infer_task_type, pg_types_to_hints
+ 
+     feature_names = data["features"].split(",")
+     col_types = (data.get("colTypes") or "").split(",")
+-    return {
++    cfg = {
+         "task_type": infer_task_type(data.get("nclass", -1)),
+         "stype_hints": pg_types_to_hints(feature_names, col_types),
+     }
++    if data["architecture"] == "ptnas":
++        cfg["search_budget"] = float(data["spec"].get("searchBudget") or 0)
++    return cfg
+ 
+ 
+ async def on_train(data: dict):
+     req = TaskRequest(data, is_inference=False)
+     architecture = data["architecture"]
+-    is_token_format = architecture in ("auto_pipeline", "tabpfn")
++    typed = is_typed_inprocess(architecture)
+     await init_database(
+         req,
+-        in_libsvm_format=not is_token_format,
+-        field_sep="\t" if architecture == "tabpfn" else None,
++        in_libsvm_format=not (typed or architecture == "auto_pipeline"),
++        field_sep="\t" if typed else None,
+     )
+ 
+     await websocket.send(AckTaskResponse(req.session_id).to_json())
+@@ -207,9 +212,7 @@ async def on_train(data: dict):
+                 libsvm_data=g.data_loader,
+                 args=current_app.config["config_args"],
+                 db=current_app.config["db_connector"],
+-                tabpfn_cfg=(
+-                    _tabpfn_cfg_from_task(data) if architecture == "tabpfn" else None
+-                ),
++                typed_cfg=_typed_cfg_from_task(data) if typed else None,
+             ),
+             table_name=data["table"],
+             epoch=data["spec"]["epoch"],
+@@ -263,11 +266,11 @@ async def train_task(
+ 
+     print(f"train done. model_id: {model_id}")
+ 
+-    # tabpfn is in-context: the fitted context lives in the in-process
+-    # session_store keyed by model_id, not in the router. Skip router
+-    # registration so each PREDICT re-fits the context (and so a stale router
+-    # row can't point inference at a context that no longer exists in memory).
+-    if NEURDB_CONNECTOR and setup._model_name != "tabpfn":
++    # typed in-process models (tabpfn, ptnas) keep their fitted state in the
++    # in-process session_store keyed by model_id, not in the router. Skip
++    # router registration so each PREDICT re-fits (and so a stale router row
++    # can't point inference at state that no longer exists in memory).
++    if NEURDB_CONNECTOR and not is_typed_inprocess(setup._model_name):
+         NEURDB_CONNECTOR.register_model(
+             model_id, table_name, feature_names, target_name
+         )
+@@ -278,11 +281,12 @@ async def train_task(
+ async def on_inference(data: dict):
+     req = TaskRequest(data, is_inference=True)
+     architecture = data["architecture"]
++    typed = is_typed_inprocess(architecture)
+ 
+     await init_database(
+         req,
+-        in_libsvm_format=architecture not in ("auto_pipeline", "tabpfn"),
+-        field_sep="\t" if architecture == "tabpfn" else None,
++        in_libsvm_format=not (typed or architecture == "auto_pipeline"),
++        field_sep="\t" if typed else None,
+     )
+     await websocket.send(AckTaskResponse(req.session_id).to_json())
+ 
+diff --git a/dbengine/nr_kernel/nr_ext/src/nodePredict.c b/dbengine/nr_kernel/nr_ext/src/nodePredict.c
+index a2fd243d..d1056aee 100644
+--- a/dbengine/nr_kernel/nr_ext/src/nodePredict.c
++++ b/dbengine/nr_kernel/nr_ext/src/nodePredict.c
+@@ -66,6 +66,22 @@ static int	nr_nested_ninput = 0;	/* # of passthrough (input) columns */
+  */
+ static bool nr_explain_only = false;
+ 
++/*
++ * True while the PREDICT node scans its input for training (or, for an
++ * in-context model, for the context); false during the inference scan.  Read
++ * by nr_predict_training_phase(), which guards quals pushed below PREDICT so
++ * that they filter only the rows to predict (see set_subquery_pathlist).
++ */
++static bool nr_predict_in_training = true;
++
++PG_FUNCTION_INFO_V1(nr_predict_training_phase);
++
++Datum
++nr_predict_training_phase(PG_FUNCTION_ARGS)
++{
++	PG_RETURN_BOOL(nr_predict_in_training);
++}
++
+ static char *initFuncName = "nr_pipeline_init";
+ #define INIT_PARAMS_ARRAY_SIZE 10
+ static Oid	initArgTypes[INIT_PARAMS_ARRAY_SIZE] =
+@@ -520,7 +536,8 @@ ExecNeurDBPredict(PlanState *pstate)
+ 						 */
+ 						predictstate->is_final = false;
+ 
+-						/* go to inference */
++						/* go to inference: pushed quals now apply */
++						nr_predict_in_training = false;
+ 						predictstate->nrpstate = NEURDBPREDICT_INFERENCE_COLLECT;
+ 					}
+ 				}
+@@ -1205,6 +1222,7 @@ ExecInitNeurDBPredict(NeurDBPredict * node, EState *estate, int eflags)
+ 		{
+ 			predictstate->nrpstate = NEURDBPREDICT_TRAIN_COLLECT;
+ 		}
++		nr_predict_in_training = !is_inference;
+ 	}
+ 
+ 	/* initialize caches */
+@@ -1256,6 +1274,7 @@ ExecEndNeurDBPredict(NeurDBPredictState * node)
+ 	nr_mat_ninput = 0;
+ 	nr_nested_mode = false;
+ 	nr_nested_ninput = 0;
++	nr_predict_in_training = true;
+ 
+ 	ExecFreeExprContext(&node->ps);
+ 	ExecEndNode(outerPlanState(node));
+diff --git a/dbengine/nr_kernel/nr_pipeline/src/interface2.c b/dbengine/nr_kernel/nr_pipeline/src/interface2.c
+index 33821142..b6355acb 100644
+--- a/dbengine/nr_kernel/nr_pipeline/src/interface2.c
++++ b/dbengine/nr_kernel/nr_pipeline/src/interface2.c
+@@ -24,6 +24,7 @@
+ #include <utils/memutils.h>
+ 
+ #include <neurdb/predict.h>
++#include <neurdb/guc.h>
+ 
+ #include <math.h>
+ 
+@@ -53,6 +54,13 @@ void _PG_init(void);
+  */
+ static int nr_engine_pin = -1;
+ 
++/*
++ * nr_pipeline.infer_batches: number of batches the inference scan sends, when
++ * it differs from the training scan (a qual pushed below PREDICT filters only
++ * the rows to predict).  0 (default) means the same as nr_task_num_batches.
++ */
++static int nr_infer_batches = 0;
++
+ void
+ _PG_init(void)
+ {
+@@ -65,6 +73,15 @@ _PG_init(void)
+ 							PGC_USERSET,
+ 							0,
+ 							NULL, NULL, NULL);
++	DefineCustomIntVariable("nr_pipeline.infer_batches",
++							"Number of batches sent by the inference scan of a "
++							"PREDICT (0 = same as nr_task_num_batches).",
++							NULL,
++							&nr_infer_batches,
++							0, 0, INT_MAX,
++							PGC_USERSET,
++							0,
++							NULL, NULL, NULL);
+ }
+ 
+ PG_FUNCTION_INFO_V1(nr_pipeline_init);
+@@ -79,8 +96,8 @@ PG_FUNCTION_INFO_V1(nr_pipeline_close);
+ static void pipeline_close();
+ 
+ /* forward declarations (used by send_inference_task before their definitions) */
+-static bool _is_tabpfn(const char *model_name);
+-static char *_build_col_types(TupleDesc tupdesc, int n_features);
++static bool _is_typed_inprocess_model(const char *model_name);
++static char *_build_col_types(TupleDesc tupdesc, const int *attnums, int n_features);
+ 
+ 
+ static PipelineSession PIPELINE_SESSION;
+@@ -546,7 +563,7 @@ send_inference_task(NrWebsocket *ws, const PipelineSession *session, int model_i
+         it,
+         session->model_name,
+         session->batch_size,
+-        session->n_batches,
++        nr_infer_batches > 0 ? nr_infer_batches : session->n_batches,
+         "metrics",
+         80,
+         session->nfeat,
+@@ -556,8 +573,9 @@ send_inference_task(NrWebsocket *ws, const PipelineSession *session, int model_i
+         char_array2str(session->feature_names, session->n_features),
+         session->target
+     );
+-    if (_is_tabpfn(session->model_name)) {
+-        char *ct = _build_col_types(session->tupdesc, session->n_features);
++    if (_is_typed_inprocess_model(session->model_name)) {
++        char *ct = _build_col_types(session->tupdesc, session->feature_attnums,
++                                    session->n_features);
+         it->colTypes = strdup(ct);
+         pfree(ct);
+     }
+@@ -829,9 +847,17 @@ static void build_libsvm_data(
+     pfree(row_data.data);
+ }
+ 
++/*
++ * Typed, in-process engine models: they receive the typed (TAB-separated)
++ * payload and keep their fitted state in the engine's process-local session
++ * store instead of the model tables.  Both physical implementations of the
++ * PREDICT operator belong here: the in-context foundation model (tabpfn) and
++ * the budgeted architecture search (ptnas).
++ */
+ static bool
+-_is_tabpfn(const char *model_name) {
+-    return model_name && strcmp(model_name, "tabpfn") == 0;
++_is_typed_inprocess_model(const char *model_name) {
++    return model_name &&
++           (strcmp(model_name, "tabpfn") == 0 || strcmp(model_name, "ptnas") == 0);
+ }
+ 
+ /* Replace framing chars inside a field so the tab/newline layout survives. */
+@@ -848,7 +874,7 @@ _sanitize_field(char *s) {
+  * Typed payload for in-context, type-aware models (e.g. tabpfn).
+  *
+  * One row per tuple, fields TAB-separated, label first then the features in
+- * column order. Each value is the type's canonical text (via SPI_getvalue /
++ * TRAIN ON order (attnums[i] is the input attribute of feature i). Each value is the type's canonical text (via SPI_getvalue /
+  * the type output function) so numbers, timestamps and text all survive
+  * losslessly; a SQL NULL becomes an empty field. This is the dual of
+  * build_libsvm_data, which forces everything to dense integers/floats and
+@@ -858,6 +884,7 @@ static void
+ build_typed_data(
+     SPITupleTable *tuptable,
+     TupleDesc tupdesc,
++    const int *attnums,
+     int n_features,
+     StringInfo out,
+     bool has_label,
+@@ -879,7 +906,7 @@ build_typed_data(
+         // features
+         for (int col = 0; col < n_features; col++) {
+             appendStringInfoChar(&row, '\t');
+-            char *v = SPI_getvalue(tuptable->vals[i], tupdesc, col + 1);
++            char *v = SPI_getvalue(tuptable->vals[i], tupdesc, attnums[col]);
+             if (v) {
+                 _sanitize_field(v);
+                 appendStringInfoString(&row, v);
+@@ -893,21 +920,21 @@ build_typed_data(
+ }
+ 
+ /*
+- * Comma-separated Postgres type names for the first n_features columns (the
+- * feature columns, same positional convention as build_*_data). Sent in the
++ * Comma-separated Postgres type names of the feature columns (attnums, in
++ * TRAIN ON order, as in build_typed_data). Sent in the
+  * task spec so the engine can derive type-aware stype hints (e.g. timestamp)
+  * that it cannot recover from the stringified values alone. Returns palloc'd
+  * memory.
+  */
+ static char *
+-_build_col_types(TupleDesc tupdesc, int n_features) {
++_build_col_types(TupleDesc tupdesc, const int *attnums, int n_features) {
+     StringInfoData s;
+     initStringInfo(&s);
+     for (int col = 0; col < n_features; col++) {
+         if (col > 0) {
+             appendStringInfoChar(&s, ',');
+         }
+-        Oid t = SPI_gettypeid(tupdesc, col + 1);
++        Oid t = SPI_gettypeid(tupdesc, attnums[col]);
+         char *name = format_type_be(t);
+         appendStringInfoString(&s, name);
+         pfree(name);
+@@ -1010,10 +1037,11 @@ build_batch_payload(PipelineSession *session,
+ 					bool has_label) {
+ 	int label_col = has_label ? session->label_col_id : 0;
+ 
+-	if (_is_tabpfn(session->model_name)) {
++	if (_is_typed_inprocess_model(session->model_name)) {
+ 		build_typed_data(
+ 			fake_table,
+ 			session->tupdesc,
++			session->feature_attnums,
+ 			session->n_features,
+ 			payload,
+ 			has_label,
+@@ -1213,6 +1241,40 @@ run_infer_batch(PipelineSession *session, bool flush) {
+ 	return result_copy;
+ }
+ 
++/*
++ * Attribute number of each TRAIN ON column in the input tupdesc, matched by
++ * exact name, so the typed payload sends the named columns whatever their
++ * position in the FROM subquery. If any name is missing (e.g. ON * expands
++ * the base table's columns but the subquery projects others), fall back to
++ * the old positional rule (feature i = attribute i+1) for all of them.
++ * Allocated in TopMemoryContext; freed by pipeline_close.
++ */
++static int *
++_feature_attnums(TupleDesc tupdesc, char **feature_names, int n_features) {
++	int *attnums = MemoryContextAlloc(TopMemoryContext, sizeof(int) * Max(n_features, 1));
++	bool all_found = true;
++
++	for (int f = 0; f < n_features && all_found; f++) {
++		attnums[f] = -1;
++		for (int i = 0; i < tupdesc->natts; i++) {
++			Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
++			if (!attr->attisdropped && strcmp(NameStr(attr->attname), feature_names[f]) == 0) {
++				attnums[f] = i + 1;
++				break;
++			}
++		}
++		if (attnums[f] < 0) {
++			elog(DEBUG1, "TRAIN ON column \"%s\" not in the input; using positional features",
++				 feature_names[f]);
++			all_found = false;
++		}
++	}
++	if (!all_found) {
++		for (int f = 0; f < n_features; f++) attnums[f] = f + 1;
++	}
++	return attnums;
++}
++
+ static int
+ _label_col_id(TupleDesc tupdesc, const char *label_col) {
+ 	// or directly inspect attributes:
+@@ -1294,6 +1356,8 @@ pipeline_init(
+     if (PIPELINE_SESSION.label_col_id < 0) {
+         elog(ERROR, "label column %s not found", target);
+     }
++    PIPELINE_SESSION.feature_attnums =
++        _feature_attnums(tupdesc, PIPELINE_SESSION.feature_names, n_features);
+ 	PIPELINE_SESSION.primary_key_ids = get_primary_key_ids(table_name);
+ 
+     // look up for existing model
+@@ -1361,7 +1425,7 @@ pipeline_init(
+          * across all of them (see pipeline_state_change).  Other models
+          * train on a single engine and persist to the shared model repo.
+          */
+-        if (_is_tabpfn(PIPELINE_SESSION.model_name)) {
++        if (_is_typed_inprocess_model(PIPELINE_SESSION.model_name)) {
+             int engine_count = 0;
+             EngineEndpoint *engines = load_ai_engines(&engine_count);
+             int eng_base = 0;
+@@ -1425,11 +1489,14 @@ pipeline_init(
+             PIPELINE_SESSION.n_features,
+             n_class
+         );
+-        if (_is_tabpfn(PIPELINE_SESSION.model_name)) {
+-            char *ct = _build_col_types(PIPELINE_SESSION.tupdesc, PIPELINE_SESSION.n_features);
++        if (_is_typed_inprocess_model(PIPELINE_SESSION.model_name)) {
++            char *ct = _build_col_types(PIPELINE_SESSION.tupdesc,
++                                        PIPELINE_SESSION.feature_attnums,
++                                        PIPELINE_SESSION.n_features);
+             tt->colTypes = strdup(ct);
+             pfree(ct);
+         }
++        tt->search_budget = NrSearchBudget;
+         if (PIPELINE_SESSION.train_wss) {
+             for (int i = 0; i < PIPELINE_SESSION.eng_count; i++) {
+                 nws_send_task(PIPELINE_SESSION.train_wss[i], T_TRAIN,
+@@ -1628,6 +1695,7 @@ pipeline_close() {
+         for (int i = 0; i < PIPELINE_SESSION.n_features; i++) pfree(PIPELINE_SESSION.feature_names[i]);
+         pfree(PIPELINE_SESSION.feature_names);
+     }
++    if (PIPELINE_SESSION.feature_attnums) pfree(PIPELINE_SESSION.feature_attnums);
+     if (PIPELINE_SESSION.target) pfree(PIPELINE_SESSION.target);
+     if (PIPELINE_SESSION.model_name) pfree(PIPELINE_SESSION.model_name);
+     if (PIPELINE_SESSION.table_name) pfree(PIPELINE_SESSION.table_name);
+diff --git a/dbengine/nr_kernel/nr_pipeline/src/interface2.h b/dbengine/nr_kernel/nr_pipeline/src/interface2.h
+index 9229784e..9345cc8d 100644
+--- a/dbengine/nr_kernel/nr_pipeline/src/interface2.h
++++ b/dbengine/nr_kernel/nr_pipeline/src/interface2.h
+@@ -43,6 +43,8 @@ typedef struct {
+     char *target;
+     TupleDesc tupdesc;
+     int label_col_id;
++    // attribute number of each TRAIN ON column in tupdesc (typed models)
++    int *feature_attnums;
+ 
+     // number of batches for train, eval, test
+     int nb_tr, nb_ev, nb_te;
+diff --git a/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.c b/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.c
+index 37e84217..a2ca0f92 100644
+--- a/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.c
++++ b/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.c
+@@ -28,6 +28,7 @@ void init_train_task_spec(TrainTaskSpec *task, const char *architecture,
+   task->target = strdup(target);
+   task->nclass = nclass;
+   task->colTypes = NULL;
++  task->search_budget = 0;
+ }
+ 
+ void init_inference_task_spec(InferenceTaskSpec *task, const char *architecture,
+@@ -117,6 +118,7 @@ void task_append_to_json(cJSON *json, void *task_spec, MLTask ml_task) {
+       cJSON *spec_json = cJSON_CreateObject();
+       cJSON_AddNumberToObject(spec_json, "batchSize", spec->batch_size);
+       cJSON_AddNumberToObject(spec_json, "epoch", spec->epoch);
++      cJSON_AddNumberToObject(spec_json, "searchBudget", spec->search_budget);
+       cJSON_AddNumberToObject(spec_json, "nBatchTrain", spec->n_batch_train);
+       cJSON_AddNumberToObject(spec_json, "nBatchEval", spec->n_batch_eval);
+       cJSON_AddNumberToObject(spec_json, "nBatchTest", spec->n_batch_test);
+diff --git a/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.h b/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.h
+index b488e32b..1da167e8 100644
+--- a/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.h
++++ b/dbengine/nr_kernel/nr_pipeline/src/utils/network/task.h
+@@ -37,6 +37,10 @@ typedef struct {
+    * (from the tupdesc); consumed by type-aware engine models (e.g. tabpfn).
+    * NULL when unused. */
+   char *colTypes;
++
++  /* model-search time budget in seconds (GUC nr_search_budget); read by
++   * search-based engine models (e.g. ptnas). 0 = the model's default. */
++  double search_budget;
+ } TrainTaskSpec;
+ 
+ typedef struct {
+diff --git a/dbengine/src/backend/neurdb/guc.c b/dbengine/src/backend/neurdb/guc.c
+index 184f6d38..66344165 100644
+--- a/dbengine/src/backend/neurdb/guc.c
++++ b/dbengine/src/backend/neurdb/guc.c
+@@ -13,6 +13,12 @@ int NrTaskEpoch;
+ int NrTaskMaxFeatures;
+ int NrTaskNumBatches;
+ 
++/*
++ * Model-search time budget, in seconds, forwarded to search-based PREDICT
++ * models (e.g. ptnas) as their T_max.  0 = the model's own default.
++ */
++double NrSearchBudget;
++
+ /*
+  * Planner cost parameters for the PREDICT (NeurDBPredict) operator, in the
+  * same arbitrary units as seq_page_cost (1.0) / cpu_tuple_cost (0.01).
+diff --git a/dbengine/src/backend/optimizer/path/allpaths.c b/dbengine/src/backend/optimizer/path/allpaths.c
+index 28ab14bf..c16ba6e0 100644
+--- a/dbengine/src/backend/optimizer/path/allpaths.c
++++ b/dbengine/src/backend/optimizer/path/allpaths.c
+@@ -27,6 +27,8 @@
+ #include "miscadmin.h"
+ #include "neurdb/guc.h"
+ #include "nodes/makefuncs.h"
++#include "catalog/pg_type.h"
++#include "parser/parse_func.h"
+ #include "nodes/nodeFuncs.h"
+ #include "nodes/supportnodes.h"
+ #ifdef OPTIMIZER_DEBUG
+@@ -2609,6 +2611,39 @@ set_subquery_pathlist(PlannerInfo *root, RelOptInfo *rel,
+ 			switch (qual_is_pushdown_safe(subquery, rti, rinfo, &safetyInfo))
+ 			{
+ 				case PUSHDOWN_SAFE:
++					if (subquery->commandType == CMD_PREDICT)
++					{
++						/*
++						 * NEURDB: a qual pushed below PREDICT must filter only
++						 * the rows to predict, never the labelled rows the
++						 * model trains on (or, for an in-context model, its
++						 * context): otherwise pushdown would change the model
++						 * and hence the predictions.  The PREDICT executor
++						 * scans its input once per training epoch and once for
++						 * inference; the pushed qual is therefore guarded as
++						 * (nr_predict_training_phase() OR qual), which passes
++						 * every row during training and applies the qual only
++						 * during inference.  The original qual also stays
++						 * above the operator, so the result is the same as
++						 * without pushdown.  Without the guard function
++						 * (extension not installed) nothing is pushed.
++						 */
++						Oid			guard = LookupFuncName(list_make1(makeString("nr_predict_training_phase")),
++														   0, NULL, true);
++
++						if (OidIsValid(guard))
++						{
++							Expr	   *phase = (Expr *) makeFuncExpr(guard, BOOLOID, NIL,
++																	 InvalidOid, InvalidOid,
++																	 COERCE_EXPLICIT_CALL);
++
++							subquery_push_qual(subquery, rte, rti,
++											   (Node *) make_orclause(list_make2(phase,
++																				 copyObject(clause))));
++						}
++						upperrestrictlist = lappend(upperrestrictlist, rinfo);
++						break;
++					}
+ 					/* Push it down */
+ 					subquery_push_qual(subquery, rte, rti, clause);
+ 					break;
+diff --git a/dbengine/src/backend/parser/query_split.c b/dbengine/src/backend/parser/query_split.c
+index 8cc53055..d17aece1 100644
+--- a/dbengine/src/backend/parser/query_split.c
++++ b/dbengine/src/backend/parser/query_split.c
+@@ -3623,6 +3623,27 @@ neurqo_plan_execution(Query* q, const char* query_string,
+ }
+ 
+ //The interface
++/*
++ * When set, the statement's final output (what doQSparse would send to the
++ * client) is written into this CREATE TABLE AS target instead.  Intermediate
++ * split results keep their own temp tables.  Set only by doQSparseInto.
++ */
++static IntoClause* neurqo_final_into = NULL;
++
++void doQSparseInto(const char* query_string, CommandTag commandTag, Node* pstmt, Query* querytree, IntoClause* into, QueryCompletion* completionTag)
++{
++	neurqo_final_into = into;
++	PG_TRY();
++	{
++		doQSparse(query_string, commandTag, pstmt, querytree, completionTag);
++	}
++	PG_FINALLY();
++	{
++		neurqo_final_into = NULL;
++	}
++	PG_END_TRY();
++}
++
+ void doQSparse(const char* query_string, CommandTag commandTag, Node* pstmt, Query* querytree, QueryCompletion* completionTag)
+ {
+ 	double started_ms = neurqo_now_ms();
+@@ -4407,7 +4428,12 @@ static List* QSExecutor(const char* query_string, CommandTag commandTag, Node* p
+ 	PortalStart(portal, NULL, 0, InvalidSnapshot);
+ 	format = 0;
+ 	PortalSetResultFormat(portal, 1, &format);
+-	if (dest == DestRemote)
++	if (dest == DestRemote && neurqo_final_into != NULL)
++	{
++		/* CREATE TABLE AS: the final result goes into the CTAS target */
++		receiver = CreateIntoRelDestReceiver(neurqo_final_into);
++	}
++	else if (dest == DestRemote)
+ 	{
+ 		receiver = CreateDestReceiver(dest);
+ 		SetRemoteDestReceiverParams(receiver, portal);
+diff --git a/dbengine/src/backend/tcop/postgres.c b/dbengine/src/backend/tcop/postgres.c
+index 9a933564..6b15ecf2 100644
+--- a/dbengine/src/backend/tcop/postgres.c
++++ b/dbengine/src/backend/tcop/postgres.c
+@@ -1237,7 +1237,55 @@ exec_simple_query(const char *query_string)
+ 		 * normal plan/portal path and the trailing EndCommand are skipped.
+ 		 */
+ 		bool		neurqo_handled = false;
+-		if (neurqo_enabled && querytree_list != NIL &&
++		Query	   *neurqo_ctas_select = NULL;
++		CreateTableAsStmt *neurqo_ctas = NULL;
++
++		/*
++		 * NeurQO also takes the SELECT of a plain CREATE TABLE AS (not a
++		 * materialized view, not WITH NO DATA, not IF NOT EXISTS): the SELECT
++		 * is rewritten as ExecCreateTableAs would, then optimized like a
++		 * top-level SELECT with its result written into the new table.
++		 */
++		if (neurqo_enabled && list_length(querytree_list) == 1)
++		{
++			Query	   *top = linitial_node(Query, querytree_list);
++
++			if (top->commandType == CMD_UTILITY &&
++				IsA(top->utilityStmt, CreateTableAsStmt))
++			{
++				CreateTableAsStmt *ctas = (CreateTableAsStmt *) top->utilityStmt;
++
++				if (ctas->objtype == OBJECT_TABLE && !ctas->if_not_exists &&
++					!ctas->into->skipData && ctas->into->viewQuery == NULL &&
++					IsA(ctas->query, Query))
++				{
++					List	   *rewritten = QueryRewrite(copyObject(castNode(Query, ctas->query)));
++
++					if (list_length(rewritten) == 1 &&
++						linitial_node(Query, rewritten)->commandType == CMD_SELECT)
++					{
++						neurqo_ctas = ctas;
++						neurqo_ctas_select = linitial_node(Query, rewritten);
++					}
++				}
++			}
++		}
++
++		if (neurqo_ctas_select != NULL)
++		{
++			query_splitting_algorithm = RelationshipCenter;
++			if (snapshot_set)
++			{
++				PopActiveSnapshot();
++				snapshot_set = false;
++			}
++			CHECK_FOR_INTERRUPTS();
++			doQSparseInto(query_string, commandTag, parsetree->stmt,
++						  neurqo_ctas_select, neurqo_ctas->into, &qc);
++			MemoryContextSwitchTo(oldcontext);
++			neurqo_handled = true;
++		}
++		else if (neurqo_enabled && querytree_list != NIL &&
+ 			linitial_node(Query, querytree_list)->commandType == CMD_SELECT)
+ 		{
+ 			query_splitting_algorithm = RelationshipCenter;
+diff --git a/dbengine/src/backend/utils/misc/guc_tables.c b/dbengine/src/backend/utils/misc/guc_tables.c
+index e7b0818e..4381e421 100644
+--- a/dbengine/src/backend/utils/misc/guc_tables.c
++++ b/dbengine/src/backend/utils/misc/guc_tables.c
+@@ -3754,6 +3754,18 @@ struct config_int ConfigureNamesInt[] =
+ 
+ struct config_real ConfigureNamesReal[] =
+ {
++	{
++		{"nr_search_budget", PGC_USERSET, NEURDB_RUNTIME_OPTIONS,
++			gettext_noop("Sets the model-search time budget, in seconds, for "
++						 "search-based PREDICT models (e.g. ptnas)."),
++			gettext_noop("0 lets the AI engine use the model's default budget."),
++			GUC_EXPLAIN
++		},
++		&NrSearchBudget,
++		0.0, 0.0, DBL_MAX,
++		NULL, NULL, NULL
++	},
++
+ 	{
+ 		{"nr_predict_startup_cost", PGC_USERSET, QUERY_TUNING_COST,
+ 			gettext_noop("Sets the planner's estimate of the one-time cost of "
+@@ -4095,7 +4107,7 @@ struct config_string ConfigureNamesString[] =
+ 			NULL,
+ 		},
+ 		&NrModelName,
+-		"armnet",
++		"ptnas",
+ 		NULL, NULL, NULL
+ 	},
+ 
+diff --git a/dbengine/src/include/neurdb/guc.h b/dbengine/src/include/neurdb/guc.h
+index 1491ee1f..39a99f69 100644
+--- a/dbengine/src/include/neurdb/guc.h
++++ b/dbengine/src/include/neurdb/guc.h
+@@ -12,6 +12,9 @@ extern PGDLLIMPORT int NrTaskEpoch;
+ extern PGDLLIMPORT int NrTaskMaxFeatures;
+ extern PGDLLIMPORT int NrTaskNumBatches;
+ 
++/* model-search time budget (seconds) for search-based PREDICT models */
++extern PGDLLIMPORT double NrSearchBudget;
++
+ /* PREDICT operator cost-model parameters (see cost_neurdbpredict) */
+ extern PGDLLIMPORT double NrPredictStartupCost;
+ extern PGDLLIMPORT double NrPredictTupleCost;
+diff --git a/dbengine/src/include/parser/query_split.h b/dbengine/src/include/parser/query_split.h
+index b49ba086..32c2575f 100644
+--- a/dbengine/src/include/parser/query_split.h
++++ b/dbengine/src/include/parser/query_split.h
+@@ -126,5 +126,10 @@ typedef struct
+ } DR_intorel;
+ 
+ void doQSparse(const char* query_string, CommandTag commandTag, Node* pstmt, Query* querytree, QueryCompletion* completionTag);
++/*
++ * doQSparse for the SELECT of a CREATE TABLE AS: the final result goes into
++ * the table described by `into` instead of to the client.
++ */
++void doQSparseInto(const char* query_string, CommandTag commandTag, Node* pstmt, Query* querytree, IntoClause* into, QueryCompletion* completionTag);
+ 
+ #endif

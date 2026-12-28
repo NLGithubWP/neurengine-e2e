@@ -1,0 +1,9 @@
+results/run/
+__pycache__/
+*.pyc
+plots/*.pdf
+plots/*.png
+plots/*.tex
+*.part*
+*.tar
+*.tar.zst
