@@ -40,7 +40,7 @@ Each query has a relational processing stage, which builds a feature table with 
 - Linux x86-64 with one NVIDIA GPU. The thesis used an RTX 3090 with 24 GB.
 - Docker with the NVIDIA Container Toolkit (`docker run --gpus` must work).
 - About 32 GB of memory for the container. PostgreSQL uses `shared_buffers = 8GB`.
-- About 80 GB of free disk space: about 25 GB for the downloaded archive and 40 GB for the loaded image.
+- About 30 GB of free disk space: about 6 GB for the downloaded archive (three parts) and about 20 GB for the loaded image.
 
 ## 1. Download and load the image
 
