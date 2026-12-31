@@ -32,7 +32,6 @@ Each query has a relational processing stage, which builds a feature table with 
   - `workloads/`: the SQL of the five queries. `data_prep/` holds the scripts that loaded the databases; the image already contains their output.
   - `results/thesis/`: the measurements behind the thesis figures. `results/arch_pool/` holds the 35-architecture pool of Experiment 2.
   - `plots/`: the plot scripts of Figures 6.1 and 6.2.
-  - `engine/`: the engine changes, as patches against `neurdb/neurdb@168db920`.
   - `docker/`: the files used to build the image.
 
 ## Requirements
@@ -125,4 +124,4 @@ Without `E2E_DATA`, the scripts plot the thesis measurements in `results/thesis/
   - The three NeurQO policy servers load the same checkpoint, each with the catalog of its database, and run on the CPU.
   - Each database session is bound to the policy server of its database through `neurqo.server_url`.
   - NeurMO's filtering and refinement run in the AI engine on the GPU.
-- **Engine source.** `engine/` holds the changes against `neurdb/neurdb@168db920` (branch `dev`): one patch for the modified files and one for the new files, including the NeurMO model of the AI engine. The NeurQO policy server in the image is built from the NeurQO repository at commit `619af3517` plus local changes, and is found at `/code/neurdb-dev/build/neurqo_runtime`.
+- **Engine source.** The engine code is on branch [`neurengine-e2e`](https://github.com/NLGithubWP/neurdb/tree/neurengine-e2e) of NLGithubWP/neurdb, commit [`2150cb88`](https://github.com/NLGithubWP/neurdb/commit/2150cb88d9d4e5b265d6e576b5ca7ab970c60c6e). The NeurQO policy server in the image is built from the NeurQO repository at commit `619af3517` plus local changes, and is found at `/code/neurdb-dev/build/neurqo_runtime`.
